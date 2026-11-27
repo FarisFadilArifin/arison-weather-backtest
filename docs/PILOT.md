@@ -19,3 +19,9 @@ The fixed lowest-probability NO rule found no executable buy under its gate in a
 ## Early January data
 
 The London data-only smoke test found order-book rows within the sampled hour on January 18 and 19. The sampled January 20 partition existed and contained zero rows inside that hour. Availability of a daily partition therefore needs a window-level check before it counts as execution evidence.
+
+## Full-period coverage before replay
+
+The study census spans **9,512 station-days** across all 29 stations. It found **564 issued forecasts**, **8,312 reconstructed forecasts**, and **636 station-days without a usable forecast** in the reviewed exports.
+
+The rule audit admitted **2,306 station-days across all 29 stations** to the compatible market cohort. On **4,941 station-days**, the supplied forecast and the venue's historical rule lacked a reviewed source mapping. The first eligible entry window is **March 29, 2026**. January listings and Telonex books remain visible in the coverage audit. P&L on the compatible cohort depends on verified book coverage and the actual fills under each strategy.
