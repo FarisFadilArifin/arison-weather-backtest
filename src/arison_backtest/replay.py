@@ -32,11 +32,17 @@ class Package:
     selected: tuple = ()
     choices: tuple = ()
     next_check: object = None
+    queued_check: object = None
     pending: bool = False
     filled: set = field(default_factory=set)
     used: D = ZERO
     reasons: Counter = field(default_factory=Counter)
     last_reason: str = ""
+
+    def unfilled_tokens(self):
+        if self.selected:
+            return tuple(token for token in self.selected if token.asset not in self.filled)
+        return tuple(token for token, _, _ in self.choices)
 
 
 def prepare(forecast, market, variant, scale, delay=0):
@@ -155,7 +161,7 @@ def plan(package, books, at):
 def quote_entry(token, books, at, scale):
     if token.terms.fee_rate is None:
         return "fee_unknown", None
-    if at < token.terms.opened or (token.closed and at >= token.closed):
+    if at < token.terms.opened or entry_closed(token, at):
         return "market_not_open", None
     status = books.bid(token.asset, at)
     if status != "ready":
@@ -167,8 +173,14 @@ def quote_entry(token, books, at, scale):
     return ("ready", intent) if intent else ("depth_or_venue_minimum", None)
 
 
+def entry_closed(token, at):
+    return (token.closed is not None and at >= token.closed) or (
+        token.settled is not None and at >= token.settled
+    )
+
+
 def execute(intent, books, at):
-    if intent.token.closed and at >= intent.token.closed:
+    if entry_closed(intent.token, at):
         return None
     book = books.ask_book(intent.token.asset, at)
     if not book or not book.asks:
@@ -198,18 +210,21 @@ def maker_sale(tape, token, started, cutoff, shares, vwap, multiple):
     due = started + LATENCY
     resting = None
     saw_depth = False
-    for book in tape.events((token.asset,), started - AGE, stop, depth_only=True):
-        if not books.update(book) or book.bids is None:
-            continue
-        if book.received < due:
+    rows = tape.events((token.asset,), started - AGE, stop, depth_only=True)
+    for at, batch in receipt_batches(rows, due):
+        book = None
+        for row in batch:
+            if books.update(row):
+                book = row
+        if book is None or book.bids is None or not book.fresh(at):
             continue
         saw_depth = True
         if resting is None:
             if not book.bids or book.bids[0][0] < target:
-                resting = book.received
+                resting = at
             continue
         if book.venue > resting and sum(size for price, size in book.bids if price > target) >= qty:
-            return (book.received, qty, target), "sold"
+            return (at, qty, target), "sold"
     if not saw_depth:
         return None, "exit_depth_unknown"
     if not tape.covers((token.asset,), started - AGE, stop, exit=True):
@@ -234,28 +249,29 @@ class Portfolio:
 
     def advance(self, at):
         while self.pending_cash and self.pending_cash[0][0] <= at:
-            _, _, proceeds, realized = heappop(self.pending_cash)
-            if self.cash is not None:
-                self.cash += proceeds
-            self.realized += realized
+            stamp = self.pending_cash[0][0]
+            while self.pending_cash and self.pending_cash[0][0] == stamp:
+                _, _, proceeds, realized = heappop(self.pending_cash)
+                if self.cash is not None:
+                    self.cash += proceeds
+                self.realized += realized
             self.peak_realized = max(self.realized, self.peak_realized)
             self.drawdown = max(self.drawdown, self.peak_realized - self.realized)
 
 
-def timeline(packages, tape):
-    opening = min(p.opening for p in packages)
-    closing = packages[0].deadline
-    assets = {t.asset for p in packages for t in (*p.selected, *(row[0] for row in p.choices))}
-    yield opening, 0, None
-    if assets:
-        # Read one market at a time via bounded, receipt-ordered batches.
-        for at, rows in groupby(
-            tape.events(assets, opening - AGE, closing), key=lambda b: b.received
-        ):
-            if at < opening:
-                yield opening, -1, tuple(rows)
-            else:
-                yield at, 0, tuple(rows)
+def receipt_batches(events, opening):
+    """Apply all packets received by the opening before its first decision."""
+    seed = []
+    for at, rows in groupby(events, key=lambda book: book.received):
+        if at <= opening:
+            seed.extend(rows)
+            continue
+        if seed is not None:
+            yield opening, seed
+            seed = None
+        yield at, tuple(rows)
+    if seed is not None:
+        yield opening, seed
 
 
 def arm_key(variant, scale, multiple):
@@ -302,6 +318,8 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
     choose_sale = lru_cache(maxsize=4096)(partial(maker_sale, tape))
     sequence = count()
     queue = []
+    cash_waiters = defaultdict(dict)
+    cash_events = set()
     openings = iter(sorted(rows, key=lambda row: (row[0].window(delay)[0], row[0].station)))
     upcoming = next(openings, None)
 
@@ -311,8 +329,28 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
     def stream(watchers, cohort, books, iterator):
         event = next(iterator, None)
         if event:
-            at, priority, data = event
-            push(at, priority, "market", (watchers, cohort, books, iterator, data))
+            at, data = event
+            push(at, 0, "market", (watchers, cohort, books, iterator, data))
+
+    def eligible_time(package, at):
+        return at + LATENCY <= cutoff and at + LATENCY < package.deadline
+
+    def request_check(key, package, books, at):
+        if completed(package):
+            return
+        at = max(at, package.next_check)
+        if not eligible_time(package, at):
+            return
+        if package.queued_check is None or at < package.queued_check:
+            package.queued_check = at
+            push(at, 3, "check", (key, package, books))
+
+    def wake_waiters(key, at):
+        for package_id, (package, books) in tuple(cash_waiters[key].items()):
+            if eligible_time(package, at):
+                request_check(key, package, books, at)
+            else:
+                del cash_waiters[key][package_id]
 
     while queue or upcoming:
         if upcoming and (not queue or upcoming[0].window(delay)[0] <= queue[0][0]):
@@ -321,32 +359,39 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
             opening, closing = forecast.window(delay)
             if opening >= closing or opening > cutoff:
                 continue
-            cohort, watchers = [], defaultdict(set)
+            cohort, watchers, books = [], defaultdict(set), Books()
             for variant, scale, multiple in arms:
                 key = arm_key(variant, scale, multiple)
                 package = prepare(forecast, market, variant, scale, delay)
                 results[key][1].append(package)
-                watched = {t.asset for t in package.selected} | {
-                    row[0].asset for row in package.choices
-                }
-                if not watched:
+                tokens = package.unfilled_tokens()
+                if not tokens:
                     package.last_reason = "no_candidate"
                     package.reasons["no_candidate"] += 1
                     continue
-                for asset in watched:
-                    watchers[asset].add(len(cohort))
+                for token in tokens:
+                    watchers[token.asset].add(len(cohort))
                 cohort.append((key, package))
+                boundaries = {
+                    when
+                    for token in tokens
+                    for when in (token.terms.opened, token.closed, token.settled)
+                    if when is not None and opening < when and eligible_time(package, when)
+                }
+                for when in sorted(boundaries):
+                    push(when, 2, "wake", (key, package, books))
             if cohort:
-                iterator = iter(timeline([p for _, p in cohort], tape))
-                stream(watchers, cohort, Books(), iterator)
+                iterator = receipt_batches(tape.events(watchers, opening - AGE, closing), opening)
+                stream(watchers, cohort, books, iterator)
             continue
 
-        at, priority, _, tag, payload = heappop(queue)
+        at, _, _, tag, payload = heappop(queue)
         if at > cutoff:
             break
         if tag == "arrival":
             key, package, books, intents = payload
             state, _, entries = results[key]
+            previously_available = state.cash - state.reserved if state.cash is not None else None
             state.advance(at)
             package.pending = False
             for intent in intents:
@@ -362,7 +407,7 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
                 package.filled.add(intent.token.asset)
                 package.used += fill[1][-1][0]
                 entries.append((at, package, intent, fill))
-                record(
+                cash_times = record(
                     state,
                     tape,
                     at,
@@ -373,46 +418,78 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
                     sequence,
                     choose_sale=choose_sale,
                 )
+                if state.cash is not None:
+                    for when in cash_times:
+                        event_key = (when, key)
+                        if event_key not in cash_events:
+                            cash_events.add(event_key)
+                            push(when, 2, "cash", key)
+            if (
+                previously_available is not None
+                and state.cash - state.reserved > previously_available
+            ):
+                wake_waiters(key, at)
             continue
 
-        watchers, cohort, books, iterator, data = payload
-        if all(completed(package) for _, package in cohort):
-            iterator.close()
+        if tag == "cash":
+            cash_events.discard((at, payload))
+            results[payload][0].advance(at)
+            wake_waiters(payload, at)
             continue
-        stream(watchers, cohort, books, iterator)
-        changed = set()
-        for book in data or ():
-            if books.update(book):
-                changed.update(watchers[book.asset])
-        if priority < 0:
+        if tag == "wake":
+            key, package, books = payload
+            request_check(key, package, books, at)
             continue
-        event_packages = sorted(changed) if data is not None else range(len(cohort))
-        for index in event_packages:
-            key, package = cohort[index]
-            if (
-                completed(package)
-                or package.pending
-                or at < package.next_check
-                or at + LATENCY > cutoff
-                or at + LATENCY >= package.deadline
-            ):
+        if tag == "market":
+            watchers, cohort, books, iterator, data = payload
+            if all(completed(package) for _, package in cohort):
+                iterator.close()
                 continue
-            state = results[key][0]
-            state.advance(at)
+            stream(watchers, cohort, books, iterator)
+            changed = set()
+            for book in data:
+                if books.update(book):
+                    changed.update(watchers[book.asset])
+            visiting = range(len(cohort)) if at == cohort[0][1].opening else sorted(changed)
+            for index in visiting:
+                key, package = cohort[index]
+                request_check(key, package, books, at)
+            continue
+
+        key, package, books = payload
+        if package.queued_check != at:
+            continue
+        package.queued_check = None
+        if completed(package) or package.pending:
+            continue
+        tokens = package.unfilled_tokens()
+        if all(books.bid(token.asset, at) == "bid_unknown" for token in tokens):
+            if at == package.opening:
+                package.reasons["bid_unknown"] += 1
+                package.last_reason = "bid_unknown"
+            # Wait for evidence instead of restarting the cooldown on a blind check.
+            continue
+        state = results[key][0]
+        state.advance(at)
+        intents, reason = plan(package, books, at)
+        if reason not in ("market_not_open", "no_open_leg"):
             package.next_check = at + RETRY
-            intents, reason = plan(package, books, at)
-            if intents:
-                reserve = sum(i.reserve for i in intents)
-                if state.cash is not None and state.cash - state.reserved < reserve:
-                    reason = "cash_insufficient"
-                else:
-                    if package.variant.kind == "no-edge" and not package.selected:
-                        package.selected = (intents[0].token,)
-                    state.reserved += reserve
-                    package.pending = True
-                    push(at + LATENCY, 1, "arrival", (key, package, books, intents))
-            package.reasons[reason] += 1
-            package.last_reason = reason
+        if intents:
+            reserve = sum(i.reserve for i in intents)
+            if state.cash is not None and state.cash - state.reserved < reserve:
+                reason = "cash_insufficient"
+            else:
+                if package.variant.kind == "no-edge" and not package.selected:
+                    package.selected = (intents[0].token,)
+                state.reserved += reserve
+                package.pending = True
+                push(at + LATENCY, 1, "arrival", (key, package, books, intents))
+        if reason == "cash_insufficient":
+            cash_waiters[key][id(package)] = (package, books)
+        else:
+            cash_waiters[key].pop(id(package), None)
+        package.reasons[reason] += 1
+        package.last_reason = reason
 
     for state, _, entries in results.values():
         state.advance(cutoff)
@@ -438,6 +515,7 @@ def record(state, tape, at, package, intent, fill, cutoff, sequence, *, choose_s
     remaining = shares
     proceeds = ZERO
     weighted_days = ZERO
+    cash_times = []
     if sale:
         when, qty, price = sale
         remaining -= qty
@@ -445,6 +523,7 @@ def record(state, tape, at, package, intent, fill, cutoff, sequence, *, choose_s
         heappush(
             state.pending_cash, (when, next(sequence), proceeds, proceeds - cost * qty / shares)
         )
+        cash_times.append(when)
         weighted_days += cost * qty / shares * D(str((when - at).total_seconds())) / 86400
     settled = token.settled if token.payout is not None else None
     payout = remaining * token.payout if settled and at <= settled <= cutoff else None
@@ -453,6 +532,8 @@ def record(state, tape, at, package, intent, fill, cutoff, sequence, *, choose_s
             state.pending_cash,
             (settled, next(sequence), payout, payout - cost * remaining / shares),
         )
+        if payout > ZERO:
+            cash_times.append(settled)
     weighted_days += (
         cost
         * remaining
@@ -486,6 +567,7 @@ def record(state, tape, at, package, intent, fill, cutoff, sequence, *, choose_s
             "net": proceeds + payout - cost if payout is not None else None,
         }
     )
+    return cash_times
 
 
 def summarize(fills):

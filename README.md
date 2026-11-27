@@ -11,7 +11,7 @@ Install Python 3.12+ and uv. Run `uv sync --locked` and `uv run pytest`. Use the
 1. Set `TELONEX_API_KEY` in the process environment or Windows user environment. Keep it outside Git.
 2. Run `inventory` with one or more `--forecast` arguments. The reader accepts original ML08 records, audited research feeds, and sealed CDF exports. Pass retained Gamma captures or event-batch directories with `--gamma`, and verified payout captures with `--oracle`.
 3. Run `discover --market-cache <directory>` to retrieve missing venue events. Repeat to resume. Use `oracle --market-cache <directory> --output <payouts.json>` to obtain timestamped payouts. Add these paths to subsequent commands. Optionally run `catalog --catalog-parquet <Telonex markets parquet> --output <catalog.json>` and pass the result with `--catalog` to audit listings before retrieving venue details.
-4. Run `acquire` with the same inputs. Start with a small `--limit` and `--quotes` to compare depth and top-of-book evidence. Each completed Parquet has a checksum receipt and retains the requested time windows. The default disk floor is 8 GiB. Save a private job list with `--plan-output` and resume it with `acquire --from-plan`.
+4. Run `acquire` with the same inputs. Start with a small `--limit` and `--quotes` to compare depth and top-of-book evidence. Each completed Parquet has a checksum receipt and retains the requested time windows. The default disk floor is 8 GiB. Run `plan --output <entry-plan.json>` to save a private job list, then use `acquire --from-plan` and `check-acquisition --from-plan` to track verified files, provider omissions, and pending transfers.
 5. Run `study --output out/study.json`. Use `--ledger .private/ledger.json` for a private fill audit or `--variant yes2-80` for a narrow regression. Use `acquire-exits --from-study out/study.json` to acquire post-entry coverage, then rerun the study. Repeat if earlier sales enable additional entries.
 
 ```powershell
@@ -21,6 +21,8 @@ uv run arison-backtest study --forecast C:/research/forecasts.json --gamma C:/re
 ```
 
 Publish derived aggregate findings and synthetic fixtures. The full study JSON, raw market data, forecast exports, and fill-level ledgers contain private research inputs or acquisition details.
+
+The PowerShell campaign runner in `scripts/run-campaign.ps1` expects a data directory with `forecasts/historical-native.json`, `forecasts/sealed-cdf.json`, `forecasts/issued-roster.json`, `forecasts/issued-november.json`, `gamma/`, `catalog.json`, and `oracle-full.json`. Run it with `-DataRoot <directory>` to resume verified downloads and replay. Use `-PlanOnly` to generate the scope without acquiring data. The runner reports outstanding transfers separately from partitions the provider reported missing.
 
 ## Strategy matrix
 
@@ -42,9 +44,10 @@ Every arm runs on five schedules. The original starts at ML08 receipt and ends a
 ## Replay evidence
 
 - Issued forecasts use their recorded availability or receipt. Eligible reconstructed forecasts use the 08:03 local timing assumption. The default reporting cutoff is midnight UTC three calendar days after the final local market date.
-- Receipt time determines event order. Venue time determines the two-second maximum age. Orders have two seconds of latency and the entry loop waits five seconds after every attempted check. Fresh top quotes can establish bid presence. Buys use executable ask depth and sells use executable bid depth.
+- Receipt time determines event order. Venue time determines the two-second maximum age. Orders have two seconds of latency. The entry loop applies ready book updates before opening checks and rechecks fresh cached evidence at cooldown expiry. Fresh top quotes can establish bid presence. Buys use executable ask depth and sells use executable bid depth.
 - The current AWC templates and recognized legacy NOAA and Weather Underground rules bind the station and target date. Other legacy rules require a reviewed mapping supplied with `--legacy`. Map each condition ID to `station`, `day`, `source`, `contract`, and `description_sha256`. For a CDF with no native target contract, the mapping uses an empty contract field. Fee terms are the terms retained in the historical venue capture.
-- The report distinguishes missing evidence from observed no-bid and separates unresolved payouts from closed P&L. Realized drawdown follows realized sales and settlement flows. Shared coverage requires partition receipts for the eligible token set. Inspect the event-level diagnostics for missing or stale evidence within those files.
+- The report distinguishes missing evidence from observed no-bid and separates unresolved payouts from closed P&L. Realized drawdown follows the net realized change at each timestamp. Shared-cohort results run every selected delay from fresh starting cash on the same station-days, with verified window-level depth for eligible tokens and complete fee and payout evidence.
+- Arison actuals skill for forecasts with native brackets uses the matching target contract. CDF forecasts use a separate fixed-bin skill metric with same-source actuals. Official venue payouts remain the trading settlement authority.
 - Numerical planning and the corrected receive-order method are adapted from Arison Weather Bot revision `f5665b05b6709e9bd802b16fc01720d075f43edf`.
 
 [Telonex Polymarket coverage](https://telonex.io/docs/exchanges/polymarket) · [Telonex terms](https://telonex.io/terms) · [Polymarket fees](https://docs.polymarket.com/trading/fees)

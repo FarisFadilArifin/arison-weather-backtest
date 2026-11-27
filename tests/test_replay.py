@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import date, timedelta
+from heapq import heappush
 
 import pytest
 
@@ -21,7 +22,7 @@ from arison_backtest.model import (
     local,
     order,
 )
-from arison_backtest.replay import Books, maker_sale, plan, prepare, run, run_matrix
+from arison_backtest.replay import Books, Portfolio, maker_sale, plan, prepare, run, run_matrix
 
 
 class FixtureTape:
@@ -34,6 +35,9 @@ class FixtureTape:
             for b in self.rows
             if b.asset in assets and start <= b.received < stop and (not depth_only or b.depth)
         )
+
+    def covers(self, assets, start, stop, *, exit=False):
+        return True
 
 
 @pytest.fixture
@@ -97,6 +101,63 @@ def test_receive_order_between_poll_slots_and_budget(market):
     assert all(fill["filled_at"] == arrival for fill in state.fills)
     assert not packages[0].pending
     check_ledger(state, cutoff)
+
+
+@pytest.mark.parametrize("seed_second", [-1, 0, 1])
+def test_opening_uses_received_quotes_without_a_blind_cooldown(market, seed_second):
+    forecast, contract = market
+    opened = forecast.received
+    submitted = opened + timedelta(seconds=max(0, seed_second))
+    arrival = submitted + timedelta(seconds=2)
+    tape = FixtureTape(
+        [
+            event("1", opened + timedelta(seconds=seed_second)),
+            event("1", arrival),
+            event("1", arrival + timedelta(seconds=1), ask=".80", bid=None),
+        ]
+    )
+    cutoff = opened + timedelta(days=2)
+    state, _, entries = run([(forecast, contract)], tape, arm("yes1-50"), 5, 0, cutoff)
+    assert len(entries) == 1
+    assert state.fills[0]["filled_at"] == arrival
+    check_ledger(state, cutoff)
+
+
+def test_rechecks_the_cached_quote_at_cooldown_expiry(market):
+    forecast, contract = market
+    opened = forecast.received
+    tape = FixtureTape(
+        [
+            event("1", opened, bid=None),
+            event("1", opened + timedelta(seconds=4)),
+            event("1", opened + timedelta(seconds=7)),
+            event("1", opened + timedelta(seconds=8), ask=".80", bid=None),
+        ]
+    )
+    cutoff = opened + timedelta(days=2)
+    state, packages, _ = run([(forecast, contract)], tape, arm("yes1-50"), 5, 0, cutoff)
+    assert packages[0].reasons == {"no_bid": 1, "ready": 1}
+    assert state.fills[0]["filled_at"] == opened + timedelta(seconds=7)
+
+
+def test_market_open_rechecks_cached_quote_without_a_new_packet(market):
+    forecast, contract = market
+    token_opened = forecast.received + timedelta(seconds=2)
+    bounds = forecast.ranked[0].bounds
+    bracket = contract.brackets[bounds]
+    token = replace(bracket.yes, terms=replace(bracket.yes.terms, opened=token_opened))
+    contract.brackets[bounds] = replace(bracket, yes=token)
+    arrival = token_opened + timedelta(seconds=2)
+    tape = FixtureTape(
+        [
+            event(token.asset, token_opened - timedelta(seconds=1)),
+            event(token.asset, arrival),
+        ]
+    )
+    cutoff = token_opened + timedelta(days=2)
+    state, _, _ = run([(forecast, contract)], tape, arm("yes1-50"), 5, 0, cutoff)
+    assert len(state.fills) == 1
+    assert state.fills[0]["filled_at"] == arrival
 
 
 def test_sixty_minute_delay_reopens_after_original_window(market):
@@ -182,3 +243,29 @@ def test_no_losses_count_and_maker_needs_strict_improvement(market):
     assert sale == (at + timedelta(seconds=4), D("12.50"), D(".30"))
     _, reason = maker_sale(tape, token, at, at + timedelta(hours=1), D(25), D(".20"), 5)
     assert reason == "ineligible"
+
+
+def test_maker_posts_at_due_time_using_already_received_depth(market):
+    f, m = market
+    at = f.received
+    token = next(iter(m.brackets.values())).yes
+    tape = FixtureTape(
+        [
+            event(token.asset, at + timedelta(seconds=1), bid=".20"),
+            event(token.asset, at + timedelta(seconds=3), bid=".31"),
+        ]
+    )
+    sale, reason = maker_sale(tape, token, at, at + timedelta(hours=1), D(25), D(".10"), 3)
+    assert reason == "sold"
+    assert sale == (at + timedelta(seconds=3), D("12.50"), D(".30"))
+
+
+@pytest.mark.parametrize("pnl", [(-10, 11), (11, -10)])
+def test_drawdown_nets_settlements_with_the_same_timestamp(market, pnl):
+    forecast, _ = market
+    at = forecast.received
+    state = Portfolio(0, D(100))
+    for sequence, value in enumerate(pnl):
+        heappush(state.pending_cash, (at, sequence, D(0), D(value)))
+    state.advance(at)
+    assert (state.realized, state.peak_realized, state.drawdown) == (D(1), D(1), D(0))

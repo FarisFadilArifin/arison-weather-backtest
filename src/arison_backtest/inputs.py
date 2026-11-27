@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -42,6 +43,8 @@ LABEL = re.compile(
 )
 AWC_URL = re.compile(r"https://aviationweather\.gov/api/data/metar\?\S+")
 RULE_DATE = re.compile(r"\bon (\d{1,2} [A-Z][a-z]{2} '\d{2})\.")
+SOURCE_BRIDGE = "NOAA/AWC METAR equivalence explicitly accepted by owner; WU not bridged"
+SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def read(path):
@@ -73,6 +76,12 @@ def forecasts(paths):
                     keep_forecast(selected, forecast)
                 except (ValueError, KeyError, TypeError, ArithmeticError):
                     rejected[key] = "invalid_forecast_lineage"
+            for row in source.get("actuals", ()):
+                if row.get("station") in STATIONS:
+                    try:
+                        load_cdf_actual(actuals, row, source.get("extension") or {})
+                    except (ValueError, KeyError, TypeError, ArithmeticError):
+                        continue
             continue
         for item in source:
             row = item["record"]
@@ -80,11 +89,23 @@ def forecasts(paths):
                 continue
             key = row["station"], date.fromisoformat(row["local_date"])
             if item["kind"] in ("actual", "research_actual"):
-                if row.get("synthetic") is False and row["status"] in ("finalized", "research"):
-                    actual_key = (*key, row["target"]["contract_sha256"])
-                    version = instant(row["finalized_at"])
-                    if actual_key not in actuals or actuals[actual_key][0] < version:
-                        actuals[actual_key] = (version, number(row["point"]["value"]))
+                try:
+                    expected = "research" if item["kind"] == "research_actual" else "finalized"
+                    if row.get("synthetic") is False and row.get("status") == expected:
+                        point, target = row["point"], row["target"]
+                        if point["unit"] != target["unit"]:
+                            raise ValueError("Actual target unit mismatch")
+                        keep_actual(
+                            actuals,
+                            key,
+                            target["source"],
+                            point["unit"],
+                            target["contract_sha256"],
+                            row["finalized_at"],
+                            point["value"],
+                        )
+                except (ValueError, KeyError, TypeError, ArithmeticError):
+                    pass
                 continue
             if (
                 item["kind"] not in ("forecast", "research_forecast")
@@ -93,7 +114,10 @@ def forecasts(paths):
             ):
                 continue
             try:
-                if item["kind"] == "research_forecast" and not prior_training(
+                research = item["kind"] == "research_forecast"
+                if row.get("status") != ("research" if research else "published"):
+                    raise ValueError("Forecast envelope and record status disagree")
+                if research and not prior_training(
                     row.get("model_training_through"), key[1], row.get("model_sha256")
                 ):
                     raise ValueError("Unverified training cutoff")
@@ -118,30 +142,130 @@ def forecast_key(forecast):
     return (forecast.evidence != "issued", not bool(forecast.ranked), forecast.received)
 
 
+def normalized_source(source):
+    if not isinstance(source, str):
+        raise ValueError("Invalid source name")
+    source = source.casefold()
+    return "weather_underground" if source == "wunderground" else source
+
+
+def keep_actual(actuals, identity, source, unit, contract, available, value):
+    station, day = identity
+    source, available, value = normalized_source(source), instant(available), number(value)
+    if (
+        not source
+        or unit not in ("C", "F")
+        or not isinstance(contract, str)
+        or value != value.to_integral_value()
+        or available < local(station, day + timedelta(days=1), 0)
+    ):
+        raise ValueError("Invalid provenance or native integer actual")
+    key = (*identity, source, unit, contract)
+    previous = actuals.get(key)
+    if previous is None or previous[0] < available:
+        actuals[key] = (available, value)
+
+
+def load_cdf_actual(actuals, row, extension):
+    if row.get("is_proxy") is not False or not SHA256.fullmatch(row.get("sha256") or ""):
+        return
+    identity = row["station"], date.fromisoformat(row["day"])
+    source, unit = normalized_source(row["source"]), row["unit"]
+    target = row.get("original_target")
+    if target is None:
+        if row.get("availability_basis") == "sealed_snapshot_reconstructed_availability":
+            keep_actual(actuals, identity, source, unit, "", row["available_at"], row["value"])
+        return
+    # Issued snapshot actuals keep the original contract even when the seal
+    # additionally permits an observation-family comparison for research CDFs.
+    original_source = normalized_source(target["source"])
+    contract = target.get("contract_sha256") or ""
+    snapshot = row.get("source_snapshot_sha256") or ""
+    if (
+        target["timezone"] != STATIONS[identity[0]]
+        or target["unit"] != unit
+        or not contract
+        or not SHA256.fullmatch(snapshot)
+        or snapshot != extension.get("owner_snapshot_sha256")
+    ):
+        return
+    bridged = {source, original_source} == {"noaa", "awc"} and extension.get(
+        "source_bridge"
+    ) == SOURCE_BRIDGE
+    if source != original_source and not bridged:
+        return
+    keep_actual(
+        actuals, identity, original_source, unit, contract, row["available_at"], row["value"]
+    )
+    keep_actual(actuals, identity, source, unit, "", row["available_at"], row["value"])
+
+
+def skill_input(forecast, actuals):
+    value = actuals.get(
+        (
+            forecast.station,
+            forecast.day,
+            normalized_source(forecast.source),
+            forecast.unit,
+            forecast.contract,
+        )
+    )
+    if value is None or value[0] <= forecast.received:
+        return None
+    if not forecast.cdf:
+        return forecast, value[1], "arison_actual"
+    lower, values = forecast.cdf
+    step = 2 if forecast.unit == "F" else 1
+    start = lower // step * step
+    starts = range(start, lower + len(values), step)
+    bounds = [
+        (None, start - 1),
+        *((k, k + step - 1) for k in starts),
+        (starts[-1] + step, None),
+    ]
+    # The fixed finite bins define the prediction ranks. Include tails in the
+    # distribution for scoring when the outcome is beyond the stored support.
+    ranked = tuple(sorted(probabilities(forecast, bounds), key=lambda b: None in b.bounds))
+    return replace(forecast, ranked=ranked), value[1], "arison_actual_cdf_fixed_bins"
+
+
 def cdf_forecast(row, key):
     station, day = key
     lineage = row["provenance"]
-    origin = lineage.get("training_origin")
-    issued = lineage.get("availability_basis") in ("recorded", "recorded_publication")
-    if not issued and not prior_training(
+    basis = lineage.get("availability_basis")
+    issued = basis in ("recorded", "recorded_publication")
+    if (not issued and basis != "assumed_issue") or not prior_training(
         lineage.get("training_through"), day, lineage.get("model_sha256")
     ):
         raise ValueError("Unverified historical training")
     utc_cutoff = local(station, day, 8)
     if row["timezone"] != STATIONS[station] or row["unit"] not in ("C", "F"):
         raise ValueError("CDF time zone or temperature unit mismatch")
-    if not issued and origin and instant(origin) > utc_cutoff:
+    if instant(lineage["training_origin"]) > utc_cutoff:
         raise ValueError("Training origin comes after input cutoff")
+    available = instant(row["available_at"])
+    if available < utc_cutoff:
+        raise ValueError("Forecast availability precedes its cutoff")
     received = max(
-        instant(row["available_at"]),
+        available,
         utc_cutoff + (timedelta(0) if issued else timedelta(minutes=3)),
     )
+    lower = row["cdf_lower"]
     values = tuple(map(number, row["cdf_values"]))
-    if not values or any(not ZERO <= x <= ONE for x in values) or sorted(values) != list(values):
+    if (
+        type(lower) is not int
+        or not 3 <= len(values) <= 4002
+        or any(not ZERO <= x <= ONE for x in values)
+        or sorted(values) != list(values)
+        or values[0] > D("1e-10")
+        or ONE - values[-1] > D("1e-10")
+    ):
         raise ValueError("Invalid CDF")
     # Preserved integer-temperature CDF. Brackets must come from a reviewed
     # market mapping, since this export has no native bracket distribution.
     target = lineage.get("original_target") or {}
+    if target and (target.get("timezone") != row["timezone"] or target.get("unit") != row["unit"]):
+        raise ValueError("Original CDF target does not match the native time zone or unit")
     source = target.get("source", row["source"])
     contract = target.get("contract_sha256", "")
     return Forecast(
@@ -153,7 +277,7 @@ def cdf_forecast(row, key):
         row["unit"],
         "issued" if issued else "reconstructed",
         (),
-        (int(row["cdf_lower"]), values),
+        (lower, values),
     )
 
 
@@ -162,7 +286,7 @@ def probabilities(forecast, bounds):
         return forecast.ranked
     lower, values = forecast.cdf
 
-    def at(k):
+    def edge(k):
         if k < lower:
             return ZERO
         offset = k - lower
@@ -171,7 +295,8 @@ def probabilities(forecast, bounds):
     buckets = [
         Bracket(
             (lo, hi),
-            (ONE if hi is None else at(hi)) - (ZERO if lo is None else at(lo - 1)),
+            # The sealed CDF stores P(rounded temperature < k) at edge k.
+            (ONE if hi is None else edge(hi + 1)) - (ZERO if lo is None else edge(lo)),
             ordinal,
         )
         for ordinal, (lo, hi) in enumerate(sorted(bounds, key=lambda b: (b[0] is not None, b[0])))
@@ -240,7 +365,7 @@ def legacy_wu(body, forecast):
     )
     unit = {"C": "celsius", "F": "fahrenheit"}[forecast.unit]
     return (
-        forecast.source.casefold() == "weather_underground"
+        normalized_source(forecast.source) == "weather_underground"
         and {code.upper() for code in stations} == {forecast.station}
         and f"in degrees {unit} on {written}".casefold() in body.casefold()
     )

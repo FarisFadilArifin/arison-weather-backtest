@@ -1,6 +1,7 @@
 """Backtest census, acquisition and portfolio study commands."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import subprocess
@@ -11,11 +12,12 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import islice
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import duckdb
 import httpx
 
-from .inputs import forecasts, gamma_market, probabilities, read, sha, slug
+from .inputs import forecasts, gamma_market, probabilities, read, sha, skill_input, slug
 from .model import AGE, DELAYS, END, ONE, START, STATIONS, VARIANTS, ZERO, D, days, instant, local
 from .replay import arm_key, breakdown, prepare, run, run_matrix, summarize
 from .telonex import (
@@ -38,9 +40,21 @@ ORACLE = "https://data-api.polymarket.com/v2/resolutions"
 def write(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, default=str, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(value, stream, default=str, indent=2)
+            stream.write("\n")
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def combine(paths):
@@ -63,16 +77,22 @@ def event_map(path):
     return value
 
 
-def load_events(paths, directory):
+def load_events(paths, directory, required=None):
     result = {}
     for path in paths:
         files = sorted(path.glob("*.json")) if path.is_dir() else [path]
         for source in files:
             result.update(event_map(source))
     if directory:
-        for path in sorted(directory.glob("*.json")):
+        for path in event_files(directory, required):
             result[path.stem] = read(path)
     return result
+
+
+def event_files(directory, required):
+    if required is None:
+        return sorted(directory.glob("*.json"))
+    return [path for name in sorted(required) if (path := directory / f"{name}.json").is_file()]
 
 
 def catalog(args):
@@ -205,12 +225,13 @@ def valid_listing_year(event, canonical):
 
 
 def oracle(args):
-    events = load_events(args.gamma, args.market_cache)
+    requested_days = scope(args)
+    events = load_events(args.gamma, args.market_cache, {slug(*day) for day in requested_days})
     source = combine(args.oracle)
     if args.output.is_file():
         source.update(read(args.output))
     ids = {}
-    for item in scope(args):
+    for item in requested_days:
         event = events.get(slug(*item), {})
         conditions = {child["conditionId"].casefold() for child in event.get("markets", [])}
         if conditions - source.keys():
@@ -266,8 +287,12 @@ def utc_text(value):
     return instant(value).isoformat()
 
 
-def assets_for(forecast, market):
-    packages = [prepare(forecast, market, variant, 5) for variant in VARIANTS]
+def selected_variants(args):
+    return [v for v in VARIANTS if not args.variant or v.name in args.variant]
+
+
+def assets_for(forecast, market, variants):
+    packages = [prepare(forecast, market, variant, 5) for variant in variants]
     unique = {
         token.asset: token
         for p in packages
@@ -276,9 +301,10 @@ def assets_for(forecast, market):
     return unique
 
 
-def load_study(args, tape):
+def load_study(args, tape, *, assess_depth=True):
     inputs, rejected, actuals = forecasts(args.forecast)
-    gamma = load_events(args.gamma, args.market_cache)
+    requested_days = scope(args)
+    gamma = load_events(args.gamma, args.market_cache, {slug(*day) for day in requested_days})
     templates = read(args.templates)
     old_rules = combine(args.legacy)
     official = combine(args.oracle)
@@ -287,8 +313,9 @@ def load_study(args, tape):
     markets, shared = [], defaultdict(set)
     requests = defaultdict(list)
     skill = defaultdict(lambda: [0, 0, 0, ZERO, defaultdict(lambda: [0, ZERO, 0])])
+    variants = selected_variants(args)
 
-    for station, day in scope(args):
+    for station, day in requested_days:
         forecast = inputs.get((station, day))
         event = gamma.get(slug(station, day))
         record = {
@@ -316,10 +343,9 @@ def load_study(args, tape):
         elif args.catalog and record["market"] == "unknown":
             record["market"] = "not_in_catalog"
         coverage.append(record)
-        if forecast:
-            native = actuals.get((station, day, forecast.contract))
-            if native and forecast.ranked:
-                score(skill, forecast, temperature_winner(forecast, native[1]), "arison_actual")
+        if assess_depth and forecast and (sample := skill_input(forecast, actuals)):
+            scored, actual, basis = sample
+            score(skill, scored, temperature_winner(scored, actual), basis)
         if not forecast or record["market"] != "listed":
             continue
         try:
@@ -332,9 +358,13 @@ def load_study(args, tape):
             continue
         record["market"] = "compatible"
         winner = [b.bounds for b in market.brackets.values() if b.yes.payout == ONE]
-        if len(winner) == 1 and all(b.yes.payout in (ZERO, ONE) for b in market.brackets.values()):
+        if (
+            assess_depth
+            and len(winner) == 1
+            and all(b.yes.payout in (ZERO, ONE) for b in market.brackets.values())
+        ):
             score(skill, forecast, winner[0], "official_payout")
-        eligible = assets_for(forecast, market)
+        eligible = assets_for(forecast, market, variants)
         if not eligible:
             record["entry_depth"] = "no_eligible_tokens"
             continue
@@ -355,14 +385,17 @@ def load_study(args, tape):
                 statuses[delay] = "forecast_after_deadline"
                 continue
             start = opening - AGE
-            complete = tape.covers(eligible, start, closing)
-            available = bool(tape.files(eligible, start, closing, True))
-            statuses[delay] = (
-                "partitions_present" if complete else ("partial" if available else "missing")
-            )
-            if complete and record["fees"] == record["payouts"] == "complete":
-                shared[delay].add((station, day))
-            usable |= available
+            if assess_depth:
+                complete = tape.covers(eligible, start, closing)
+                available = bool(tape.files(eligible, start, closing, True))
+                statuses[delay] = (
+                    "partitions_present" if complete else ("partial" if available else "missing")
+                )
+                if complete and record["fees"] == record["payouts"] == "complete":
+                    shared[delay].add((station, day))
+                usable |= available
+            else:
+                statuses[delay] = "planned"
             for asset in eligible:
                 for partition in utc_days(start, closing):
                     window = partition_window(start, closing, partition)
@@ -441,6 +474,7 @@ def download(args, jobs):
     args.cache.mkdir(parents=True, exist_ok=True)
     received = Counter()
     new_files = 0
+    processed = 0
     ordered = iter(sorted(jobs, key=lambda item: (item[1], item[0], item[2])))
     with client() as web, ThreadPoolExecutor(max_workers=args.workers) as pool:
 
@@ -465,13 +499,29 @@ def download(args, jobs):
             if not batch:
                 break
             for receipt, new in pool.map(transfer, batch):
+                processed += 1
                 received[receipt["status"]] += 1
                 if new:
                     new_files += 1
                     received["bytes"] += receipt.get("bytes", 0)
-                if new and new_files % 25 == 0:
-                    print(json.dumps({"new_partitions": new_files, **received}), flush=True)
-    print(json.dumps({"planned": len(jobs), "new_partitions": new_files, **received}), flush=True)
+                if processed % 100 == 0 or (new and new_files % 25 == 0):
+                    print(
+                        json.dumps(
+                            {
+                                "planned": len(jobs),
+                                "processed": processed,
+                                "new_partitions": new_files,
+                                **received,
+                            }
+                        ),
+                        flush=True,
+                    )
+    print(
+        json.dumps(
+            {"planned": len(jobs), "processed": processed, "new_partitions": new_files, **received}
+        ),
+        flush=True,
+    )
 
 
 def check_ledger(state, cutoff):
@@ -509,12 +559,10 @@ def check_ledger(state, cutoff):
     assert state.reserved == ZERO
 
 
-def save_run(result, state, packages, shared, cutoff, name):
+def results_for(state, packages, cutoff):
     check_ledger(state, cutoff)
-    subset = [r for r in state.fills if (r["station"], r["day"]) in shared]
-    result[name] = {
-        "all_available": summarize(state.fills),
-        "shared_partitions": summarize(subset),
+    return {
+        **summarize(state.fills),
         "breakdown": breakdown(state.fills),
         "realized_pnl": state.realized,
         "realized_drawdown": state.drawdown,
@@ -531,54 +579,90 @@ def save_run(result, state, packages, shared, cutoff, name):
     }
 
 
-def study(args, tape, coverage, rows, shared, jobs, skill):
+def exit_requests_for(exit_jobs, entries, cutoff, depth_channel, multiple):
+    for at, _, intent, fill in entries:
+        token = intent.token
+        stop = min(filter(None, (cutoff, token.closed, token.settled)))
+        if at >= stop or fill[2][0] / fill[0] * multiple >= ONE:
+            continue
+        for day in utc_days(at - AGE, stop):
+            exit_jobs[token.asset, day, depth_channel].append(partition_window(at - AGE, stop, day))
+
+
+def record_matrix(rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, entries_only):
+    for variant in variants:
+        for scale, exits in schedules:
+            for multiple in exits:
+                state, packages, entries = matrix[arm_key(variant, scale, multiple)]
+                name = f"{variant.name}/{delay}m/{scale}x/{multiple or 'settle'}/portfolio"
+                if scale == 5:
+                    exit_requests_for(exit_jobs, entries, cutoff, tape.depth_channel, multiple or 3)
+                yield name, state, packages
+                if scale == 5 and multiple == 0 and not entries_only:
+                    for target in (3, 5):
+                        fixed, _, _ = run(
+                            rows,
+                            tape,
+                            variant,
+                            scale,
+                            target,
+                            cutoff,
+                            delay=delay,
+                            starting_cash=None,
+                            fixed_entries=entries,
+                        )
+                        yield (
+                            f"{variant.name}/{delay}m/{scale}x/{target}/matched-entries",
+                            fixed,
+                            [],
+                        )
+
+
+def study(args, tape, coverage, rows, shared, jobs, skill, *, inventory=False):
     cutoff = args.cutoff or datetime.combine(args.end + timedelta(days=3), time(0), UTC)
     result = {}
     exit_jobs = defaultdict(list)
     ledger = {}
-    variants = [v for v in VARIANTS if not args.variant or v.name in args.variant]
+    per_delay = {delay: shared[delay] for delay in args.delay}
+    shared_days = set.intersection(*per_delay.values())
+    shared_rows = [row for row in rows if (row[0].station, row[0].day) in shared_days]
+    variants = [] if inventory else selected_variants(args)
     schedules = ((1, (0,)), (5, (0,) if args.entry_only else (0, 3, 5)))
     arms = [(v, scale, exit) for v in variants for scale, exits in schedules for exit in exits]
     for delay in args.delay:
         if not arms:
             break
         matrix = run_matrix(rows, tape, arms, cutoff, delay=delay)
-        for variant in variants:
-            for scale, exits in schedules:
-                for multiple in exits:
-                    state, packages, entries = matrix[arm_key(variant, scale, multiple)]
-                    name = f"{variant.name}/{delay}m/{scale}x/{multiple or 'settle'}/portfolio"
-                    save_run(result, state, packages, shared[delay], cutoff, name)
+        for name, state, packages in record_matrix(
+            rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, args.entry_only
+        ):
+            result[name] = {"all_available": results_for(state, packages, cutoff)}
+            if args.ledger:
+                ledger[name] = {"all_available": state.fills}
+        if len(shared_rows) == len(rows):
+            for name in result:
+                if f"/{delay}m/" in name:
+                    result[name]["shared_partitions"] = result[name]["all_available"]
                     if args.ledger:
-                        ledger[name] = state.fills
-                    if scale == 5:
-                        for at, _, intent, fill in entries:
-                            token = intent.token
-                            stop = min(filter(None, (cutoff, token.closed, token.settled)))
-                            if at < stop and (fill[2][0] / fill[0]) * 3 < ONE:
-                                for day in utc_days(at - AGE, stop):
-                                    exit_jobs[token.asset, day, tape.depth_channel].append(
-                                        partition_window(at - AGE, stop, day)
-                                    )
-                    if scale == 5 and multiple == 0 and not args.entry_only:
-                        for target in (3, 5):
-                            fixed, _, _ = run(
-                                rows,
-                                tape,
-                                variant,
-                                scale,
-                                target,
-                                cutoff,
-                                delay=delay,
-                                starting_cash=None,
-                                fixed_entries=entries,
-                            )
-                            fixed_name = (
-                                f"{variant.name}/{delay}m/{scale}x/{target}/matched-entries"
-                            )
-                            save_run(result, fixed, [], shared[delay], cutoff, fixed_name)
-                            if args.ledger:
-                                ledger[fixed_name] = fixed.fills
+                        ledger[name]["shared_partitions"] = ledger[name]["all_available"]
+        else:
+            del matrix
+            common = run_matrix(shared_rows, tape, arms, cutoff, delay=delay)
+            for name, state, packages in record_matrix(
+                shared_rows,
+                common,
+                variants,
+                schedules,
+                tape,
+                delay,
+                cutoff,
+                exit_jobs,
+                args.entry_only,
+            ):
+                result[name]["shared_partitions"] = results_for(state, packages, cutoff)
+                if args.ledger:
+                    ledger[name]["shared_partitions"] = state.fills
+            del common
         print(json.dumps({"delay_completed": delay, "regimes": len(result)}), flush=True)
     counts = {
         name: dict(Counter(row[name] for row in coverage))
@@ -598,16 +682,13 @@ def study(args, tape, coverage, rows, shared, jobs, skill):
         "model_skill": skill,
         "entry_partitions_planned": len(jobs),
         "entry_delays_minutes": args.delay,
-        "shared_station_days": {delay: len(shared[delay]) for delay in args.delay},
+        "common_station_days": len(shared_days),
+        "covered_station_days_by_delay": {delay: len(days) for delay, days in per_delay.items()},
         "exit_requests": [
             (*key, merged_windows(windows)) for key, windows in sorted(exit_jobs.items())
         ],
         "variants": result,
-        "sha256": {
-            str(p): sha(p)
-            for p in (*args.forecast, *args.gamma, *args.oracle, *args.legacy, args.templates)
-            if p.is_file()
-        },
+        "input_evidence": input_evidence(args, tape),
     }
     write(args.output, report)
     if args.ledger:
@@ -626,11 +707,43 @@ def study(args, tape, coverage, rows, shared, jobs, skill):
     )
 
 
+def input_evidence(args, tape):
+    captures = (*args.gamma, *((args.market_cache,) if args.market_cache else ()))
+    manifests = {}
+    required = {slug(*day) for day in scope(args)}
+    for folder in (p for p in captures if p.is_dir()):
+        digest = hashlib.sha256()
+        count = 0
+        for item in event_files(folder, required if folder == args.market_cache else None):
+            digest.update(f"{item.name} {sha(item)}\n".encode())
+            count += 1
+        manifests[str(folder)] = {"files": count, "sha256": digest.hexdigest()}
+    paths = (*args.forecast, *captures, *args.oracle, *args.legacy, args.templates, args.catalog)
+    return {
+        "file_sha256": {str(p): sha(p) for p in paths if p and p.is_file()},
+        "market_directory_manifests": manifests,
+        "telonex": tape.evidence(),
+        "runtime_sha256": {
+            path.name: sha(path) for path in sorted(Path(__file__).parent.glob("*.py"))
+        },
+    }
+
+
 def parser():
     cli = argparse.ArgumentParser(prog="arison-backtest")
     cli.add_argument(
         "action",
-        choices=("inventory", "catalog", "discover", "oracle", "acquire", "study", "acquire-exits"),
+        choices=(
+            "inventory",
+            "catalog",
+            "discover",
+            "oracle",
+            "plan",
+            "acquire",
+            "study",
+            "acquire-exits",
+            "check-acquisition",
+        ),
     )
     cli.add_argument("--start", type=date.fromisoformat, default=START)
     cli.add_argument("--end", type=date.fromisoformat, default=END)
@@ -671,12 +784,14 @@ def main():
         cli.error("Invalid study date range, batch limit or disk floor")
     if args.action == "discover" and not args.market_cache:
         cli.error("discover requires --market-cache")
-    if args.action in ("inventory", "study", "oracle", "catalog") and not args.output:
+    if args.action in ("inventory", "study", "oracle", "catalog", "plan") and not args.output:
         cli.error("This command requires --output")
     if args.action == "catalog" and not args.catalog_parquet:
         cli.error("catalog requires --catalog-parquet")
     if args.action == "acquire-exits" and not args.from_study:
         cli.error("acquire-exits requires --from-study")
+    if args.action == "check-acquisition" and bool(args.from_plan) == bool(args.from_study):
+        cli.error("check-acquisition requires exactly one of --from-plan or --from-study")
     try:
         if args.action == "catalog":
             return catalog(args)
@@ -684,31 +799,57 @@ def main():
             return discover(args)
         if args.action == "oracle":
             return oracle(args)
-        if args.action == "acquire-exits":
-            jobs = {
-                (a, date.fromisoformat(d), c): windows
-                for a, d, c, windows in read(args.from_study)["exit_requests"]
-            }
-            return download(args, jobs)
-        if args.action == "acquire" and args.from_plan:
-            jobs = {
-                (a, date.fromisoformat(d), c): windows
-                for a, d, c, windows in read(args.from_plan)["entry_requests"]
-            }
-            return download(args, jobs)
         tape = Tape(args.cache, args.depth)
-        coverage, rows, shared, jobs, skill = load_study(args, tape)
-        if args.action == "acquire":
-            if args.plan_output:
+        if args.action == "acquire-exits":
+            return download(args, read_jobs(args.from_study, "exit_requests"))
+        if args.action == "acquire" and args.from_plan:
+            return download(args, read_jobs(args.from_plan, "entry_requests"))
+        if args.action == "check-acquisition":
+            jobs = (
+                read_jobs(args.from_plan, "entry_requests")
+                if args.from_plan
+                else read_jobs(args.from_study, "exit_requests")
+            )
+            counts = Counter(tape.partition_status(*job, windows) for job, windows in jobs.items())
+            return print(json.dumps({"planned": len(jobs), **dict(counts)}), flush=True)
+        assess_depth = args.action not in ("acquire", "plan")
+        coverage, rows, shared, jobs, skill = load_study(args, tape, assess_depth=assess_depth)
+        if not assess_depth:
+            path = args.output if args.action == "plan" else args.plan_output
+            if path:
                 write(
-                    args.plan_output, {"entry_requests": [(*k, v) for k, v in sorted(jobs.items())]}
+                    path,
+                    {
+                        "entry_requests": [
+                            (*key, merged_windows(v)) for key, v in sorted(jobs.items())
+                        ]
+                    },
+                )
+            if args.action == "plan":
+                return print(
+                    json.dumps(
+                        {
+                            "planned": len(jobs),
+                            "station_days": len(coverage),
+                            "compatible_station_days": sum(
+                                row["market"] == "compatible" for row in coverage
+                            ),
+                        }
+                    )
                 )
             return download(args, jobs)
-        if args.action == "inventory":
-            args.variant = ["inventory-only"]
-        return study(args, tape, coverage, rows, shared, jobs, skill)
+        return study(
+            args, tape, coverage, rows, shared, jobs, skill, inventory=args.action == "inventory"
+        )
     except RuntimeError as exc:
         cli.exit(1, f"{exc}\n")
+
+
+def read_jobs(path, field):
+    return {
+        (asset, date.fromisoformat(day), channel): windows
+        for asset, day, channel, windows in read(path)[field]
+    }
 
 
 if __name__ == "__main__":
