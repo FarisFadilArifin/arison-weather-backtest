@@ -24,6 +24,7 @@ from .telonex import (
     TransferInterrupted,
     fetch,
     key_from_env,
+    merged_windows,
     micros,
     request,
     stamp,
@@ -536,20 +537,21 @@ def study(args, tape, coverage, rows, shared, jobs, skill):
     exit_jobs = defaultdict(list)
     ledger = {}
     variants = [v for v in VARIANTS if not args.variant or v.name in args.variant]
-    arms = [(v, s, e) for v in variants for s, e in ((1, 0), (5, 0), (5, 3), (5, 5))]
+    schedules = ((1, (0,)), (5, (0,) if args.entry_only else (0, 3, 5)))
+    arms = [(v, scale, exit) for v in variants for scale, exits in schedules for exit in exits]
     for delay in args.delay:
         if not arms:
             break
         matrix = run_matrix(rows, tape, arms, cutoff, delay=delay)
         for variant in variants:
-            for scale, exits in ((1, (0,)), (5, (0, 3, 5))):
+            for scale, exits in schedules:
                 for multiple in exits:
                     state, packages, entries = matrix[arm_key(variant, scale, multiple)]
                     name = f"{variant.name}/{delay}m/{scale}x/{multiple or 'settle'}/portfolio"
                     save_run(result, state, packages, shared[delay], cutoff, name)
                     if args.ledger:
                         ledger[name] = state.fills
-                    if scale == 5 and multiple == 0:
+                    if scale == 5:
                         for at, _, intent, fill in entries:
                             token = intent.token
                             stop = min(filter(None, (cutoff, token.closed, token.settled)))
@@ -558,6 +560,7 @@ def study(args, tape, coverage, rows, shared, jobs, skill):
                                     exit_jobs[token.asset, day, tape.depth_channel].append(
                                         partition_window(at - AGE, stop, day)
                                     )
+                    if scale == 5 and multiple == 0 and not args.entry_only:
                         for target in (3, 5):
                             fixed, _, _ = run(
                                 rows,
@@ -596,7 +599,9 @@ def study(args, tape, coverage, rows, shared, jobs, skill):
         "entry_partitions_planned": len(jobs),
         "entry_delays_minutes": args.delay,
         "shared_station_days": {delay: len(shared[delay]) for delay in args.delay},
-        "exit_requests": [(*key, windows) for key, windows in sorted(exit_jobs.items())],
+        "exit_requests": [
+            (*key, merged_windows(windows)) for key, windows in sorted(exit_jobs.items())
+        ],
         "variants": result,
         "sha256": {
             str(p): sha(p)
@@ -651,6 +656,7 @@ def parser():
     cli.add_argument("--depth", choices=CHANNELS[:-1], default=CHANNELS[0])
     cli.add_argument("--quotes", action="store_true")
     cli.add_argument("--delay", type=int, choices=DELAYS, action="append")
+    cli.add_argument("--entry-only", action="store_true")
     cli.add_argument("--variant", choices=[v.name for v in VARIANTS], action="append")
     cli.add_argument("--venue-address", type=ipaddress.IPv4Address)
     return cli
