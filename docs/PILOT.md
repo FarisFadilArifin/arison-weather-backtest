@@ -25,3 +25,15 @@ The London data-only smoke test found order-book rows within the sampled hour on
 The study census spans **9,512 station-days** across all 29 stations. It found **564 issued forecasts**, **8,312 reconstructed forecasts**, and **636 station-days without a usable forecast** in the reviewed exports.
 
 The rule audit admitted **2,306 station-days across all 29 stations** to the compatible market cohort. On **4,941 station-days**, the supplied forecast and the venue's historical rule lacked a reviewed source mapping. The first eligible entry window is **March 29, 2026**. January listings and Telonex books remain visible in the coverage audit. P&L on the compatible cohort depends on verified book coverage and the actual fills under each strategy.
+
+## November 22 roster pilot
+
+The one-day pilot checked all 29 stations. Twenty had the entry partitions available in the pilot snapshot. The three selected 5× arms had the following settlement P&L in pUSD.
+
+| Strategy | Original window | 60-minute delay |
+|---|---:|---:|
+| Top-one YES, 60¢ cap | +16.57 | +10.52 |
+| Top-two YES, 80¢ cap | −31.84 | −38.66 |
+| Best-edge NO, below 10% YES probability | +24.29 | +17.44 |
+
+Each cell contains the trades that arm could actually enter in that window. The roster pilot validates the multi-station path on one day. Its results need the full compatible cohort before they can support strategy selection.
