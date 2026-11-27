@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from itertools import islice
 from pathlib import Path
 
@@ -17,8 +17,18 @@ import httpx
 
 from .inputs import forecasts, gamma_market, probabilities, read, sha, slug
 from .model import AGE, DELAYS, END, ONE, START, STATIONS, VARIANTS, ZERO, D, days, instant, local
-from .replay import breakdown, prepare, run, summarize
-from .telonex import CHANNELS, Tape, fetch, key_from_env, micros, request, stamp, utc_days
+from .replay import arm_key, breakdown, prepare, run, run_matrix, summarize
+from .telonex import (
+    CHANNELS,
+    Tape,
+    TransferInterrupted,
+    fetch,
+    key_from_env,
+    micros,
+    request,
+    stamp,
+    utc_days,
+)
 
 GAMMA = "https://gamma-api.polymarket.com/events/slug/"
 ORACLE = "https://data-api.polymarket.com/v2/resolutions"
@@ -101,7 +111,7 @@ def catalog(args):
 
 def client():
     return httpx.Client(
-        trust_env=False, timeout=httpx.Timeout(20, connect=8), follow_redirects=False
+        trust_env=False, timeout=httpx.Timeout(40, connect=10), follow_redirects=False
     )
 
 
@@ -198,27 +208,28 @@ def oracle(args):
     source = combine(args.oracle)
     if args.output.is_file():
         source.update(read(args.output))
-    ids = sorted(
-        {
-            child["conditionId"].casefold()
-            for item in scope(args)
-            for child in events.get(slug(*item), {}).get("markets", [])
-            if child["conditionId"].casefold() not in source
-        }
-    )
+    ids = {}
+    for item in scope(args):
+        event = events.get(slug(*item), {})
+        conditions = {child["conditionId"].casefold() for child in event.get("markets", [])}
+        if conditions - source.keys():
+            ids[str(event["id"])] = conditions
+    requested = list(sorted(ids))[: args.limit]
     with client() as web:
-        for start in range(0, min(args.limit, len(ids)), 20):
-            batch = ids[start : min(start + 20, args.limit)]
-            body = venue_json(web, ORACLE, {"condition_id": ",".join(batch)}, args.venue_address)
+        for start in range(0, len(requested), 20):
+            batch = requested[start : start + 20]
+            expected = set().union(*(ids[event] for event in batch))
+            body = venue_json(web, ORACLE, {"event_id": ",".join(batch)}, args.venue_address)
             rows = body if isinstance(body, list) else body["data"]
             for row in rows:
                 payouts = row.get("payouts")
                 condition = (row.get("condition_id") or "").casefold()
-                if condition in batch and row.get("status") == "resolved":
+                if condition in expected and row.get("status") == "resolved":
                     if payouts:
                         yes, no = map(D, payouts)
-                        if yes + no == D(1000000):
-                            yes, no = yes / D(1000000), no / D(1000000)
+                        denominator = yes + no
+                        if denominator in (D(10**6), D(10**18)):
+                            yes, no = yes / denominator, no / denominator
                         if yes + no != ONE:
                             raise ValueError("Official payouts do not sum to 1")
                     elif str(row.get("price")) in (
@@ -234,8 +245,16 @@ def oracle(args):
                         "resolved_at": utc_text(row.get("resolved_at")),
                         "last_updated_at": utc_text(row["last_update_timestamp"]),
                     }
-            write(args.output, source)
-    print(json.dumps({"saved_conditions": len(source), "requested": min(len(ids), args.limit)}))
+            if start % 200 == 0:
+                write(args.output, source)
+                print(
+                    json.dumps(
+                        {"events_checked": start + len(batch), "saved_conditions": len(source)}
+                    ),
+                    flush=True,
+                )
+    write(args.output, source)
+    print(json.dumps({"saved_conditions": len(source), "requested_events": len(requested)}))
 
 
 def utc_text(value):
@@ -426,16 +445,19 @@ def download(args, jobs):
 
         def transfer(job):
             asset, day, channel = job
-            return fetch(
-                web,
-                args.cache,
-                asset,
-                day,
-                channel,
-                key,
-                int(args.min_free_gib * 1024**3),
-                jobs[job],
-            )
+            try:
+                return fetch(
+                    web,
+                    args.cache,
+                    asset,
+                    day,
+                    channel,
+                    key,
+                    int(args.min_free_gib * 1024**3),
+                    jobs[job],
+                )
+            except TransferInterrupted:
+                return {"status": "transfer_interrupted"}, False
 
         while new_files < args.limit:
             batch = tuple(islice(ordered, min(args.workers, args.limit - new_files)))
@@ -455,14 +477,22 @@ def check_ledger(state, cutoff):
     for fill in state.fills:
         shares = sum(q for p, q in fill["levels"])
         notional = sum(p * q for p, q in fill["levels"])
+        fees = sum(
+            (q * fill["fee_rate"] * p * (ONE - p)).quantize(D(".00001"), ROUND_HALF_UP)
+            for p, q in fill["levels"]
+        )
         assert (shares, notional) == (fill["shares"], fill["notional"])
+        assert fees == fill["fee"]
         assert fill["worst"] <= fill["limit"] and shares > ZERO
+        remaining = shares
         if fill["sale"]:
             at, qty, price = fill["sale"]
             assert fill["filled_at"] < at <= cutoff and qty <= shares
             assert fill["sale_proceeds"] == qty * price
+            remaining -= qty
         if fill["payout"] is not None:
             assert fill["filled_at"] <= fill["settled_at"] <= cutoff
+            assert fill["payout"] == remaining * fill["payout_per_share"]
             assert fill["net"] == fill["sale_proceeds"] + fill["payout"] - (
                 fill["notional"] + fill["fee"]
             )
@@ -505,15 +535,16 @@ def study(args, tape, coverage, rows, shared, jobs, skill):
     result = {}
     exit_jobs = defaultdict(list)
     ledger = {}
+    variants = [v for v in VARIANTS if not args.variant or v.name in args.variant]
+    arms = [(v, s, e) for v in variants for s, e in ((1, 0), (5, 0), (5, 3), (5, 5))]
     for delay in args.delay:
-        for variant in VARIANTS:
-            if args.variant and variant.name not in args.variant:
-                continue
+        if not arms:
+            break
+        matrix = run_matrix(rows, tape, arms, cutoff, delay=delay)
+        for variant in variants:
             for scale, exits in ((1, (0,)), (5, (0, 3, 5))):
                 for multiple in exits:
-                    state, packages, entries = run(
-                        rows, tape, variant, scale, multiple, cutoff, delay=delay
-                    )
+                    state, packages, entries = matrix[arm_key(variant, scale, multiple)]
                     name = f"{variant.name}/{delay}m/{scale}x/{multiple or 'settle'}/portfolio"
                     save_run(result, state, packages, shared[delay], cutoff, name)
                     if args.ledger:
@@ -545,6 +576,7 @@ def study(args, tape, coverage, rows, shared, jobs, skill):
                             save_run(result, fixed, [], shared[delay], cutoff, fixed_name)
                             if args.ledger:
                                 ledger[fixed_name] = fixed.fills
+        print(json.dumps({"delay_completed": delay, "regimes": len(result)}), flush=True)
     counts = {
         name: dict(Counter(row[name] for row in coverage))
         for name in ("forecast", "market", "fees", "payouts", "entry_depth")
@@ -610,6 +642,8 @@ def parser():
     cli.add_argument("--output", type=Path)
     cli.add_argument("--ledger", type=Path)
     cli.add_argument("--from-study", type=Path)
+    cli.add_argument("--from-plan", type=Path)
+    cli.add_argument("--plan-output", type=Path)
     cli.add_argument("--cutoff", type=instant)
     cli.add_argument("--limit", type=int, default=100)
     cli.add_argument("--workers", type=int, choices=range(1, 9), default=4)
@@ -650,9 +684,19 @@ def main():
                 for a, d, c, windows in read(args.from_study)["exit_requests"]
             }
             return download(args, jobs)
+        if args.action == "acquire" and args.from_plan:
+            jobs = {
+                (a, date.fromisoformat(d), c): windows
+                for a, d, c, windows in read(args.from_plan)["entry_requests"]
+            }
+            return download(args, jobs)
         tape = Tape(args.cache, args.depth)
         coverage, rows, shared, jobs, skill = load_study(args, tape)
         if args.action == "acquire":
+            if args.plan_output:
+                write(
+                    args.plan_output, {"entry_requests": [(*k, v) for k, v in sorted(jobs.items())]}
+                )
             return download(args, jobs)
         if args.action == "inventory":
             args.variant = ["inventory-only"]

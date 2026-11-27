@@ -1,0 +1,21 @@
+# Telonex replay pilot
+
+The Shenzhen market for November 22, 2026 is the missing-bid regression. The corrected retained Pendulum replay recovered both losing YES legs and matched the live cost of **2.72012 pUSD** to ledger precision. The Telonex replay also found both losing brackets. Its baseline 1× fills cost **2.77044 pUSD**, about **0.05032 pUSD** more. The simulated fills occurred later than the live bid check and used different executable prices.
+
+## Timing check on Shenzhen
+
+This table uses the 5× share plan with official settlement. It covers one station-day.
+
+| Delay from 08:00 local | Top-two YES, 80¢ cap | Best-edge NO, below 10% YES probability |
+|---|---:|---:|
+| Original window | −14.11349 | +2.97360 |
+| 15 minutes | −14.67543 | +2.72552 |
+| 30 minutes | −14.06220 | +2.97360 |
+| 45 minutes | −14.85529 | +3.96640 |
+| 60 minutes | −13.61320 | +4.21472 |
+
+The fixed lowest-probability NO rule found no executable buy under its gate in any of the five windows. The eligible entries in the table use different contracts or prices across timings. The sample establishes that all schedule and order paths can execute with historical data. A strategy comparison needs the larger cohort.
+
+## Early January data
+
+The London data-only smoke test found order-book rows within the sampled hour on January 18 and 19. The sampled January 20 partition existed and contained zero rows inside that hour. Availability of a daily partition therefore needs a window-level check before it counts as execution evidence.

@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache, partial
 from heapq import heappop, heappush
 from itertools import count, groupby
 
@@ -209,7 +210,11 @@ def maker_sale(tape, token, started, cutoff, shares, vwap, multiple):
             continue
         if book.venue > resting and sum(size for price, size in book.bids if price > target) >= qty:
             return (book.received, qty, target), "sold"
-    return None, "unfilled" if saw_depth else "exit_depth_unknown"
+    if not saw_depth:
+        return None, "exit_depth_unknown"
+    if not tape.covers((token.asset,), started - AGE, stop, exit=True):
+        return None, "exit_depth_incomplete"
+    return None, "unfilled"
 
 
 @dataclass
@@ -253,6 +258,10 @@ def timeline(packages, tape):
                 yield at, 0, tuple(rows)
 
 
+def arm_key(variant, scale, multiple):
+    return variant.name, scale, multiple
+
+
 def run(
     rows,
     tape,
@@ -265,32 +274,45 @@ def run(
     starting_cash=D(1000),
     fixed_entries=None,
 ):
-    """Chronological finite portfolio. With fixed entries, replay only matched exits."""
+    if fixed_entries is None:
+        return run_matrix(
+            rows,
+            tape,
+            [(variant, scale, exit_multiple)],
+            cutoff,
+            delay=delay,
+            starting_cash=starting_cash,
+        )[arm_key(variant, scale, exit_multiple)]
     state = Portfolio(exit_multiple, starting_cash)
     sequence = count()
-    if fixed_entries is not None:
-        for entry in fixed_entries:
-            at, package, intent, fill = entry
-            state.advance(at)
-            record(state, tape, at, package, intent, fill, cutoff, sequence)
-        state.advance(cutoff)
-        return state, [], fixed_entries
+    for entry in fixed_entries:
+        at, package, intent, fill = entry
+        state.advance(at)
+        record(state, tape, at, package, intent, fill, cutoff, sequence)
+    state.advance(cutoff)
+    return state, [], fixed_entries
+
+
+def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
+    """Share archive decoding across arms with independently funded portfolios."""
+    results = {
+        arm_key(variant, scale, multiple): (Portfolio(multiple, starting_cash), [], [])
+        for variant, scale, multiple in arms
+    }
+    choose_sale = lru_cache(maxsize=4096)(partial(maker_sale, tape))
+    sequence = count()
     queue = []
-    entries = []
-    packages = []
-    # Open each market lazily, with pre-entry book seed events queued before
-    # the first decision at that same instant.
     openings = iter(sorted(rows, key=lambda row: (row[0].window(delay)[0], row[0].station)))
     upcoming = next(openings, None)
 
     def push(at, priority, tag, payload):
         heappush(queue, (at, priority, next(sequence), tag, payload))
 
-    def stream(package, books, iterator):
+    def stream(watchers, cohort, books, iterator):
         event = next(iterator, None)
         if event:
             at, priority, data = event
-            push(at, priority, "market", (package, books, iterator, data))
+            push(at, priority, "market", (watchers, cohort, books, iterator, data))
 
     while queue or upcoming:
         if upcoming and (not queue or upcoming[0].window(delay)[0] <= queue[0][0]):
@@ -299,22 +321,35 @@ def run(
             opening, closing = forecast.window(delay)
             if opening >= closing or opening > cutoff:
                 continue
-            package = prepare(forecast, market, variant, scale, delay)
-            packages.append(package)
-            if not (package.selected or package.choices):
-                package.last_reason = "no_candidate"
-                package.reasons["no_candidate"] += 1
-                continue
-            stream(package, Books(), iter(timeline([package], tape)))
+            cohort, watchers = [], defaultdict(set)
+            for variant, scale, multiple in arms:
+                key = arm_key(variant, scale, multiple)
+                package = prepare(forecast, market, variant, scale, delay)
+                results[key][1].append(package)
+                watched = {t.asset for t in package.selected} | {
+                    row[0].asset for row in package.choices
+                }
+                if not watched:
+                    package.last_reason = "no_candidate"
+                    package.reasons["no_candidate"] += 1
+                    continue
+                for asset in watched:
+                    watchers[asset].add(len(cohort))
+                cohort.append((key, package))
+            if cohort:
+                iterator = iter(timeline([p for _, p in cohort], tape))
+                stream(watchers, cohort, Books(), iterator)
             continue
+
         at, priority, _, tag, payload = heappop(queue)
         if at > cutoff:
             break
-        state.advance(at)
-        package, books, extra, data = payload
         if tag == "arrival":
+            key, package, books, intents = payload
+            state, _, entries = results[key]
+            state.advance(at)
             package.pending = False
-            for intent in data:
+            for intent in intents:
                 state.reserved -= intent.reserve
                 fill = execute(intent, books, at)
                 if not fill:
@@ -327,53 +362,76 @@ def run(
                 package.filled.add(intent.token.asset)
                 package.used += fill[1][-1][0]
                 entries.append((at, package, intent, fill))
-                record(state, tape, at, package, intent, fill, cutoff, sequence)
+                record(
+                    state,
+                    tape,
+                    at,
+                    package,
+                    intent,
+                    fill,
+                    cutoff,
+                    sequence,
+                    choose_sale=choose_sale,
+                )
             continue
-        iterator = extra
-        if package.selected and len(package.filled) == len(package.selected):
+
+        watchers, cohort, books, iterator, data = payload
+        if all(completed(package) for _, package in cohort):
             iterator.close()
             continue
-        stream(package, books, iterator)
-        changed = False
+        stream(watchers, cohort, books, iterator)
+        changed = set()
         for book in data or ():
-            changed |= books.update(book)
-        # At equal receive timestamps, individual actions may observe all updates
-        # for their own market, but never a later event.
-        if priority < 0 or (data and not changed):
+            if books.update(book):
+                changed.update(watchers[book.asset])
+        if priority < 0:
             continue
-        if (
-            package.pending
-            or at < package.next_check
-            or at + LATENCY > cutoff
-            or at + LATENCY >= package.deadline
-            or (package.selected and len(package.filled) == len(package.selected))
-        ):
-            continue
-        package.next_check = at + RETRY
-        intents, reason = plan(package, books, at)
-        if intents:
-            reserve = sum(i.reserve for i in intents)
-            if state.cash is not None and state.cash - state.reserved < reserve:
-                reason = "cash_insufficient"
-            else:
-                if variant.kind == "no-edge" and not package.selected:
-                    package.selected = (intents[0].token,)
-                state.reserved += reserve
-                package.pending = True
-                push(at + LATENCY, 1, "arrival", (package, books, None, intents))
-        package.reasons[reason] += 1
-        package.last_reason = reason
-    state.advance(cutoff)
-    return state, packages, entries
+        event_packages = sorted(changed) if data is not None else range(len(cohort))
+        for index in event_packages:
+            key, package = cohort[index]
+            if (
+                completed(package)
+                or package.pending
+                or at < package.next_check
+                or at + LATENCY > cutoff
+                or at + LATENCY >= package.deadline
+            ):
+                continue
+            state = results[key][0]
+            state.advance(at)
+            package.next_check = at + RETRY
+            intents, reason = plan(package, books, at)
+            if intents:
+                reserve = sum(i.reserve for i in intents)
+                if state.cash is not None and state.cash - state.reserved < reserve:
+                    reason = "cash_insufficient"
+                else:
+                    if package.variant.kind == "no-edge" and not package.selected:
+                        package.selected = (intents[0].token,)
+                    state.reserved += reserve
+                    package.pending = True
+                    push(at + LATENCY, 1, "arrival", (key, package, books, intents))
+            package.reasons[reason] += 1
+            package.last_reason = reason
+
+    for state, _, entries in results.values():
+        state.advance(cutoff)
+    return results
 
 
-def record(state, tape, at, package, intent, fill, cutoff, sequence):
+def completed(package):
+    return package.selected and len(package.filled) == len(package.selected)
+
+
+def record(state, tape, at, package, intent, fill, cutoff, sequence, *, choose_sale=None):
     token = intent.token
     shares, levels, (notional, fee) = fill
     cost = notional + fee
     vwap = notional / shares
+    if choose_sale is None:
+        choose_sale = partial(maker_sale, tape)
     sale, exit_status = (
-        maker_sale(tape, token, at, cutoff, shares, vwap, state.exit_multiple)
+        choose_sale(token, at, cutoff, shares, vwap, state.exit_multiple)
         if state.exit_multiple
         else (None, "hold")
     )
@@ -416,10 +474,12 @@ def record(state, tape, at, package, intent, fill, cutoff, sequence):
             "levels": levels,
             "notional": notional,
             "fee": fee,
+            "fee_rate": token.terms.fee_rate,
             "sale": sale,
             "exit_status": exit_status,
             "sale_proceeds": proceeds,
             "payout": payout,
+            "payout_per_share": token.payout,
             "settled_at": settled,
             "cash_days": weighted_days,
             "open_cost": cost * remaining / shares if payout is None else ZERO,

@@ -21,7 +21,7 @@ from arison_backtest.model import (
     local,
     order,
 )
-from arison_backtest.replay import Books, maker_sale, plan, prepare, run
+from arison_backtest.replay import Books, maker_sale, plan, prepare, run, run_matrix
 
 
 class FixtureTape:
@@ -118,6 +118,28 @@ def test_sixty_minute_delay_reopens_after_original_window(market):
     assert not baseline.fills
     assert len(shifted.fills) == 1
     assert shifted.fills[0]["filled_at"] == opening + timedelta(seconds=9)
+
+
+def test_matrix_shares_tape_and_isolates_each_cash_balance(market):
+    forecast, contract = market
+    opened = forecast.received + timedelta(seconds=6)
+    rows = [
+        event(asset, at, ask=".35")
+        for at in (opened, opened + timedelta(seconds=2))
+        for asset in ("1", "2")
+    ]
+    cutoff = forecast.received + timedelta(days=2)
+    arms = [(arm("yes1-50"), 5, 0), (arm("yes2-80"), 5, 0)]
+    matrix = run_matrix([(forecast, contract)], FixtureTape(rows), arms, cutoff)
+    for variant, scale, multiple in arms:
+        actual, _, _ = matrix[variant.name, scale, multiple]
+        single, _, _ = run(
+            [(forecast, contract)], FixtureTape(rows), variant, scale, multiple, cutoff
+        )
+        assert actual.fills == single.fills
+        assert actual.cash == single.cash
+        check_ledger(actual, cutoff)
+    assert len(matrix["yes2-80", 5, 0][0].fills) == 2
 
 
 def test_no_bid_and_missing_are_distinct(market):

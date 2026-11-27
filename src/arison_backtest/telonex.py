@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 from datetime import UTC, date, datetime, timedelta
+from functools import cached_property
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +21,10 @@ API = "https://api.telonex.io/v1"
 CHANNELS = ("book_snapshot_full", "book_snapshot_25", "book_snapshot_5", "quotes")
 REQUIRED = ("asset_id", "timestamp_us", "local_timestamp_us")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+class TransferInterrupted(RuntimeError):
+    """A partition can be retried without treating its evidence as absent."""
 
 
 def key_from_env():
@@ -69,8 +74,32 @@ def request(client, url, **kwargs):
             time.sleep(min(30, int(retry)) if retry.isdecimal() else 2**attempt)
         except httpx.TransportError:
             if attempt == 2:
-                raise RuntimeError("Market data endpoint could not be reached") from None
+                raise TransferInterrupted("Market data endpoint could not be reached") from None
             time.sleep(2**attempt)
+
+
+def stream_partition(client, signed, partial, root, min_free_bytes):
+    for attempt in range(3):
+        try:
+            with client.stream("GET", signed, follow_redirects=True) as blob:
+                if blob.status_code == 200:
+                    with partial.open("wb") as stream:
+                        for chunk in blob.iter_bytes(1024 * 1024):
+                            if shutil.disk_usage(root).free - len(chunk) < min_free_bytes:
+                                raise RuntimeError(
+                                    "Download stopped at the configured free-space floor"
+                                )
+                            stream.write(chunk)
+                    return
+                if blob.status_code not in (429, 500, 502, 503, 504):
+                    raise TransferInterrupted(
+                        f"Historical file download returned HTTP {blob.status_code}"
+                    )
+        except httpx.TransportError:
+            pass
+        if attempt < 2:
+            time.sleep(2**attempt)
+    raise TransferInterrupted("Historical file transfer interrupted after three attempts")
 
 
 def merged_windows(windows):
@@ -138,57 +167,45 @@ def fetch_partition(client, root, path, asset, day, channel, key, min_free_bytes
         ):
             raise RuntimeError("Unexpected download redirect")
         partial = path.with_suffix(".partial")
-        try:
-            with client.stream("GET", signed, follow_redirects=True) as blob:
-                if blob.status_code != 200:
-                    raise RuntimeError(f"Historical file download returned HTTP {blob.status_code}")
-                with partial.open("wb") as stream:
-                    for chunk in blob.iter_bytes(1024 * 1024):
-                        if shutil.disk_usage(root).free - len(chunk) < min_free_bytes:
-                            raise RuntimeError(
-                                "Download stopped at the configured free-space floor"
-                            )
-                        stream.write(chunk)
-            with duckdb.connect() as con:
-                schema = {
-                    row[0]
-                    for row in con.execute(
-                        "DESCRIBE SELECT * FROM read_parquet(?)", [str(partial)]
-                    ).fetchall()
-                }
-                for field in REQUIRED:
-                    if field not in schema:
-                        raise ValueError(f"Telonex file missing {field}")
-                total, foreign = con.execute(
-                    "SELECT count(*), count(*) FILTER (WHERE asset_id IS NULL OR asset_id != ?) "
-                    "FROM read_parquet(?)",
-                    [asset, str(partial)],
-                ).fetchone()
-                if foreign:
-                    raise ValueError("File contains an unrelated asset")
-                if retain is not None:
-                    subset = path.with_suffix(".slice.partial")
-                    query = " OR ".join(
-                        "(local_timestamp_us >= ? AND local_timestamp_us < ?)" for _ in retain
-                    )
-                    binds = [value for window in retain for value in window]
-                    output = str(subset).replace("'", "''")
-                    total = con.execute(
-                        f"COPY (SELECT * FROM read_parquet(?) WHERE {query}) TO '{output}' "
-                        "(FORMAT PARQUET, COMPRESSION ZSTD)",
-                        [str(partial), *binds],
-                    ).fetchone()[0]
-                    subset.replace(partial)
-            record = {
-                "status": "available",
-                "rows": total,
-                "bytes": partial.stat().st_size,
-                "sha256": sha(partial),
-                "windows_us": retain,
+        stream_partition(client, signed, partial, root, min_free_bytes)
+        with duckdb.connect(config={"threads": 2}) as con:
+            schema = {
+                row[0]
+                for row in con.execute(
+                    "DESCRIBE SELECT * FROM read_parquet(?)", [str(partial)]
+                ).fetchall()
             }
-            partial.replace(path)
-        except httpx.TransportError:
-            raise RuntimeError("Historical file transfer interrupted") from None
+            for field in REQUIRED:
+                if field not in schema:
+                    raise ValueError(f"Telonex file missing {field}")
+            total, foreign = con.execute(
+                "SELECT count(*), count(*) FILTER (WHERE asset_id IS NULL OR asset_id != ?) "
+                "FROM read_parquet(?)",
+                [asset, str(partial)],
+            ).fetchone()
+            if foreign:
+                raise ValueError("File contains an unrelated asset")
+            if retain is not None:
+                subset = path.with_suffix(".slice.partial")
+                query = " OR ".join(
+                    "(local_timestamp_us >= ? AND local_timestamp_us < ?)" for _ in retain
+                )
+                binds = [value for window in retain for value in window]
+                output = str(subset).replace("'", "''")
+                total = con.execute(
+                    f"COPY (SELECT * FROM read_parquet(?) WHERE {query}) TO '{output}' "
+                    "(FORMAT PARQUET, COMPRESSION ZSTD)",
+                    [str(partial), *binds],
+                ).fetchone()[0]
+                subset.replace(partial)
+        record = {
+            "status": "available",
+            "rows": total,
+            "bytes": partial.stat().st_size,
+            "sha256": sha(partial),
+            "windows_us": retain,
+        }
+        partial.replace(path)
     record.update(asset=asset, day=str(day), channel=channel)
     temporary = receipt.with_suffix(".tmp")
     temporary.write_text(json.dumps(record), encoding="utf-8")
@@ -219,9 +236,41 @@ def levels(raw, *, bid):
     return tuple(sorted(result, reverse=bid))
 
 
+class ArchivedLevels:
+    """Decode price levels only when a replay needs the executable ladder."""
+
+    def __init__(self, rows, *, bid):
+        self.rows = rows
+        self.bid = bid
+
+    @cached_property
+    def parsed(self):
+        return levels(self.rows, bid=self.bid)
+
+    def __bool__(self):
+        for level in self.rows:
+            price, size = level["price"], level["size"]
+            if price is not None and size is not None and ZERO < number(price) < ONE:
+                if number(size) > ZERO:
+                    return True
+        return False
+
+    def __len__(self):
+        return len(self.parsed)
+
+    def __getitem__(self, key):
+        return self.parsed[key]
+
+    def __iter__(self):
+        return iter(self.parsed)
+
+
 def side(row, name, *, depth):
     if name + "s" in row:
-        return levels(row[name + "s"], bid=name == "bid")
+        raw = row[name + "s"]
+        if isinstance(raw, list) and (not raw or "size" in raw[0]):
+            return ArchivedLevels(raw, bid=name == "bid")
+        return levels(raw, bid=name == "bid")
     prefix = f"{name}_price"
     if not depth and prefix in row:
         price, size = row[prefix], row.get(f"{name}_size")
@@ -282,7 +331,7 @@ class Tape:
                 [[str(p) for p in paths], micros(start), micros(stop)],
             )
             keys = [col[0] for col in cursor.description]
-            while batch := cursor.fetchmany(1024):
+            while batch := cursor.fetchmany(128):
                 for values in batch:
                     row = dict(zip(keys, values, strict=True))
                     depth = not row["is_quote"]

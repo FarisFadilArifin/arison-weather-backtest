@@ -309,6 +309,8 @@ def gamma_market(forecast, event, templates, reviewed_legacy, official):
         yes_payout = None
         if verified is not None:
             yes_payout = number(verified)
+            if yes_payout in (D(10**18), D(5 * 10**17)):
+                yes_payout /= D(10**18)
             if yes_payout not in (ZERO, D(".5"), ONE):
                 raise ValueError("Unexpected oracle payout")
             if child.get("closed") and child.get("umaResolutionStatus") == "resolved":

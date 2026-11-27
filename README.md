@@ -2,6 +2,8 @@
 
 Research replay for Polymarket daily maximum-temperature markets. The default study covers January 1–November 24, 2026 across 29 stations, including Taipei. The coverage report accounts for all 9,512 candidate station-days. Results are exploratory because parts of this period informed previous studies.
 
+See the [Telonex pilot](docs/PILOT.md) for the Shenzhen regression and January data checks.
+
 ## Run a study
 
 Install Python 3.12+ and uv. Run `uv sync --locked` and `uv run pytest`. Use the same external `--cache` directory throughout a study. Pass `--start`, `--end`, and repeat `--station` to limit a pilot.
@@ -9,7 +11,7 @@ Install Python 3.12+ and uv. Run `uv sync --locked` and `uv run pytest`. Use the
 1. Set `TELONEX_API_KEY` in the process environment or Windows user environment. Keep it outside Git.
 2. Run `inventory` with one or more `--forecast` arguments. The reader accepts original ML08 records, audited research feeds, and sealed CDF exports. Pass retained Gamma captures or event-batch directories with `--gamma`, and verified payout captures with `--oracle`.
 3. Run `discover --market-cache <directory>` to retrieve missing venue events. Repeat to resume. Use `oracle --market-cache <directory> --output <payouts.json>` to obtain timestamped payouts. Add these paths to subsequent commands. Optionally run `catalog --catalog-parquet <Telonex markets parquet> --output <catalog.json>` and pass the result with `--catalog` to audit listings before retrieving venue details.
-4. Run `acquire` with the same inputs. Start with a small `--limit` and `--quotes` to compare depth and top-of-book evidence. Each completed Parquet has a checksum receipt and retains the requested time windows. The default disk floor is 8 GiB.
+4. Run `acquire` with the same inputs. Start with a small `--limit` and `--quotes` to compare depth and top-of-book evidence. Each completed Parquet has a checksum receipt and retains the requested time windows. The default disk floor is 8 GiB. Save a private job list with `--plan-output` and resume it with `acquire --from-plan`.
 5. Run `study --output out/study.json`. Use `--ledger .private/ledger.json` for a private fill audit or `--variant yes2-80` for a narrow regression. Use `acquire-exits --from-study out/study.json` to acquire post-entry coverage, then rerun the study. Repeat if earlier sales enable additional entries.
 
 ```powershell
