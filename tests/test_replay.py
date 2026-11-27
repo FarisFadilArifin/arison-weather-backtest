@@ -1,0 +1,162 @@
+from dataclasses import replace
+from datetime import date, timedelta
+
+import pytest
+
+from arison_backtest.cli import check_ledger
+from arison_backtest.model import (
+    END,
+    START,
+    STATIONS,
+    VARIANTS,
+    Book,
+    Bracket,
+    D,
+    Forecast,
+    Market,
+    MarketBracket,
+    Terms,
+    Token,
+    days,
+    local,
+    order,
+)
+from arison_backtest.replay import Books, maker_sale, plan, prepare, run
+
+
+class FixtureTape:
+    def __init__(self, rows):
+        self.rows = sorted(rows, key=lambda b: b.received)
+
+    def events(self, assets, start, stop, depth_only=False):
+        return (
+            b
+            for b in self.rows
+            if b.asset in assets and start <= b.received < stop and (not depth_only or b.depth)
+        )
+
+
+@pytest.fixture
+def market():
+    day = date(2026, 11, 22)
+    at = local("ZGSZ", day, 8)
+    probs = (".52", ".33", ".09", ".05", ".01")
+    bounds = ((None, 21), (22, 22), (23, 23), (24, 24), (25, None))
+    brackets = tuple(Bracket(r, D(p), i) for i, (r, p) in enumerate(zip(bounds, probs)))
+    f = Forecast("ZGSZ", day, at, "test-contract", "awc", "C", "issued", brackets)
+    terms = Terms(D(".01"), D(5), D(".01"), at - timedelta(days=1))
+    settlement = at + timedelta(days=1)
+    m = Market(
+        "ZGSZ",
+        day,
+        f.contract,
+        {
+            r: MarketBracket(
+                r,
+                Token(str(i + 1), terms, D(i == 0), settlement),
+                Token(str(i + 20), terms, D(i != 0), settlement),
+            )
+            for i, r in enumerate(bounds)
+        },
+    )
+    return f, m
+
+
+def event(asset, at, ask=".35", bid=".20", *, depth=True, age=0):
+    bids = () if bid is None else ((D(bid), D(200)),)
+    return Book(asset, at, at - timedelta(seconds=age), bids, ((D(ask), D(200)),), depth)
+
+
+def arm(name):
+    return next(v for v in VARIANTS if v.name == name)
+
+
+def test_scope():
+    assert len(STATIONS) * len(list(days(START, END))) == 9512
+    assert len(VARIANTS) == 13
+
+
+def test_five_x_minimum_is_shares(market):
+    f, m = market
+    token = next(iter(m.brackets.values())).yes
+    intent = order(token, event(token.asset, f.received, ".60"), 5)
+    assert (intent.shares, intent.budget) == (D(25), D(15))
+
+
+def test_receive_order_between_poll_slots_and_budget(market):
+    f, m = market
+    at = f.received + timedelta(seconds=7)
+    arrival = at + timedelta(seconds=2)
+    tape = FixtureTape(
+        [event(asset, at, ask=ask) for asset, ask in (("1", ".35"), ("2", ".40"))]
+        + [event("1", arrival, ask=".34"), event("2", arrival, ask=".39")]
+    )
+    cutoff = f.received + timedelta(days=2)
+    state, packages, entries = run([(f, m)], tape, arm("yes2-80"), 5, 0, cutoff)
+    assert len(entries) == 2
+    assert all(fill["filled_at"] == arrival for fill in state.fills)
+    assert not packages[0].pending
+    check_ledger(state, cutoff)
+
+
+def test_sixty_minute_delay_reopens_after_original_window(market):
+    forecast, contract = market
+    opening = forecast.received + timedelta(hours=1)
+    assert forecast.window(60) == (opening, opening + timedelta(minutes=57))
+    late = replace(forecast, received=opening + timedelta(minutes=5))
+    assert late.window(60) == (late.received, opening + timedelta(minutes=57))
+    tape = FixtureTape(
+        [
+            event("1", opening - timedelta(seconds=1)),
+            event("1", opening + timedelta(seconds=7)),
+            event("1", opening + timedelta(seconds=9)),
+        ]
+    )
+    cutoff = forecast.received + timedelta(days=2)
+    baseline, _, _ = run([(forecast, contract)], tape, arm("yes1-50"), 5, 0, cutoff)
+    shifted, _, _ = run([(forecast, contract)], tape, arm("yes1-50"), 5, 0, cutoff, delay=60)
+    assert not baseline.fills
+    assert len(shifted.fills) == 1
+    assert shifted.fills[0]["filled_at"] == opening + timedelta(seconds=9)
+
+
+def test_no_bid_and_missing_are_distinct(market):
+    f, m = market
+    package = prepare(f, m, arm("yes2-80"), 5)
+    books = Books()
+    books.update(event("1", f.received))
+    assert plan(package, books, f.received)[1] == "bid_unknown"
+    books.update(event("2", f.received, bid=None))
+    assert [i.token.asset for i in plan(package, books, f.received)[0]] == ["1"]
+    stale = f.received + timedelta(seconds=3)
+    assert books.bid("2", stale) == "bid_unknown"
+    assert not books.update(event("2", stale, age=3))
+
+
+def test_no_variants_disagree_and_thresholds_are_strict(market):
+    f, m = market
+    books = Books()
+    for asset, price in (("22", ".60"), ("23", ".70"), ("24", ".98")):
+        books.update(event(asset, f.received, price))
+    lowest = prepare(f, m, arm("no-lowest-10"), 5)
+    edge = prepare(f, m, arm("no-edge-10"), 5)
+    assert plan(lowest, books, f.received)[0][0].token.asset == "24"
+    assert plan(edge, books, f.received)[0][0].token.asset == "22"
+    assert all(str(x.token.asset) not in ("20", "21") for x in plan(edge, books, f.received)[0])
+
+
+def test_no_losses_count_and_maker_needs_strict_improvement(market):
+    f, m = market
+    at = f.received
+    token = next(iter(m.brackets.values())).yes
+    tape = FixtureTape(
+        [
+            event(token.asset, at + timedelta(seconds=n), bid=bid)
+            for n, bid in ((2, ".20"), (3, ".30"), (4, ".31"))
+        ]
+    )
+    sale, reason = maker_sale(tape, token, at, at + timedelta(hours=1), D(25), D(".10"), 3)
+    assert reason == "sold"
+    assert sale == (at + timedelta(seconds=4), D("12.50"), D(".30"))
+    _, reason = maker_sale(tape, token, at, at + timedelta(hours=1), D(25), D(".20"), 5)
+    assert reason == "ineligible"

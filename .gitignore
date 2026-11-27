@@ -1,0 +1,12 @@
+/.venv/
+/.private/
+/data/
+/out/
+.env
+.env.*
+__pycache__/
+*.parquet
+*.sqlite*
+*.partial
+.pytest_cache/
+.ruff_cache/
