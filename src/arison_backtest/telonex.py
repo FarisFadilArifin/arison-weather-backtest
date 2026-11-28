@@ -566,7 +566,10 @@ class Tape:
             )
         )
 
-    def events(self, assets, start, stop, depth_only=False):
+    def maker_books(self, asset, start, stop):
+        return self.events((asset,), start, stop, depth_only=True, include_asks=False)
+
+    def events(self, assets, start, stop, depth_only=False, *, include_asks=True):
         paths = self.files(assets, start, stop, depth_only)
         if not paths:
             return
@@ -584,10 +587,11 @@ class Tape:
             if self.depth_channel == "book_snapshot_full" and all(
                 p.parent.parent.name != "quotes" for p in paths
             ):
+                ask_projection = "cast(asks AS JSON)" if include_asks else "NULL"
                 try:
                     cursor = con.execute(
                         "SELECT asset_id, local_timestamp_us, timestamp_us, "
-                        "cast(bids AS JSON), cast(asks AS JSON) "
+                        f"cast(bids AS JSON), {ask_projection} "
                         + source
                         + "ORDER BY local_timestamp_us, timestamp_us, asset_id, filename",
                         params,
@@ -626,6 +630,6 @@ class Tape:
                         stamp(row["local_timestamp_us"]),
                         stamp(row["timestamp_us"]),
                         side(row, "bid", depth=depth),
-                        side(row, "ask", depth=depth),
+                        side(row, "ask", depth=depth) if include_asks else None,
                         depth,
                     )

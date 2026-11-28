@@ -225,7 +225,12 @@ def scan_maker_sale(tape, asset, started, stop, target, qty):
     due = started + LATENCY
     resting = None
     saw_depth = False
-    rows = tape.events((asset,), started - AGE, stop, depth_only=True)
+    maker_books = getattr(tape, "maker_books", None)
+    rows = (
+        maker_books(asset, started - AGE, stop)
+        if maker_books is not None
+        else tape.events((asset,), started - AGE, stop, depth_only=True)
+    )
     for at, batch in receipt_batches(rows, due):
         book = None
         for row in batch:

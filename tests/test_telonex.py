@@ -66,6 +66,11 @@ def test_partition_clips_resumes_and_does_not_forward_key(tmp_path):
     assert len(books) == 3
     assert books[-1].received == START + timedelta(seconds=8)
     assert books[0].depth
+    maker_books = list(tape.maker_books("123", START, START + timedelta(seconds=10)))
+    assert [(book.received, tuple(book.bids)) for book in maker_books] == [
+        (book.received, tuple(book.bids)) for book in books
+    ]
+    assert all(book.asks is None for book in maker_books)
     assert tape.evidence()["partitions"] == 1
     assert tape.evidence()["verified_generations"] == 2
 
