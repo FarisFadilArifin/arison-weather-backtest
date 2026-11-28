@@ -22,7 +22,16 @@ from arison_backtest.model import (
     local,
     order,
 )
-from arison_backtest.replay import Books, Portfolio, maker_sale, plan, prepare, run, run_matrix
+from arison_backtest.replay import (
+    Books,
+    Portfolio,
+    maker_lookup,
+    maker_sale,
+    plan,
+    prepare,
+    run,
+    run_matrix,
+)
 
 
 class FixtureTape:
@@ -258,6 +267,34 @@ def test_maker_posts_at_due_time_using_already_received_depth(market):
     sale, reason = maker_sale(tape, token, at, at + timedelta(hours=1), D(25), D(".10"), 3)
     assert reason == "sold"
     assert sale == (at + timedelta(seconds=3), D("12.50"), D(".30"))
+
+
+def test_maker_lookup_reuses_identical_rounded_orders_but_respects_order_time(market):
+    forecast, contract = market
+    at = forecast.received
+    token = next(iter(contract.brackets.values())).yes
+    cutoff = at + timedelta(hours=1)
+
+    class CountedTape(FixtureTape):
+        scans = 0
+
+        def events(self, *args, **kwargs):
+            self.scans += 1
+            return super().events(*args, **kwargs)
+
+    tape = CountedTape(
+        [
+            event(token.asset, at + timedelta(seconds=1), bid=".20"),
+            event(token.asset, at + timedelta(seconds=3), bid=".31"),
+        ]
+    )
+    lookup = maker_lookup(tape)
+    first = lookup(token, at, cutoff, D("25.001"), D(".100"), 3)
+    assert first == ((at + timedelta(seconds=3), D("12.50"), D(".30")), "sold")
+    assert lookup(token, at, cutoff, D("25.009"), D(".060"), 5) == first
+    assert tape.scans == 1
+    assert lookup(token, at + timedelta(seconds=2), cutoff, D(25), D(".10"), 3) != first
+    assert tape.scans == 2
 
 
 @pytest.mark.parametrize("pnl", [(-10, 11), (11, -10)])

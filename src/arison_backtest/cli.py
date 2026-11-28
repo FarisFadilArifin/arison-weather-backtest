@@ -19,7 +19,7 @@ import httpx
 
 from .inputs import forecasts, gamma_market, probabilities, read, sha, skill_input, slug
 from .model import AGE, DELAYS, END, ONE, START, STATIONS, VARIANTS, ZERO, D, days, instant, local
-from .replay import arm_key, breakdown, prepare, run, run_matrix, summarize
+from .replay import arm_key, breakdown, maker_lookup, prepare, run, run_matrix, summarize
 from .telonex import (
     CHANNELS,
     Tape,
@@ -589,7 +589,7 @@ def exit_requests_for(exit_jobs, entries, cutoff, depth_channel, multiple):
             exit_jobs[token.asset, day, depth_channel].append(partition_window(at - AGE, stop, day))
 
 
-def record_matrix(rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, entries_only):
+def record_matrix(rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, choose_sale):
     for variant in variants:
         for scale, exits in schedules:
             for multiple in exits:
@@ -598,7 +598,7 @@ def record_matrix(rows, matrix, variants, schedules, tape, delay, cutoff, exit_j
                 if scale == 5:
                     exit_requests_for(exit_jobs, entries, cutoff, tape.depth_channel, multiple or 3)
                 yield name, state, packages
-                if scale == 5 and multiple == 0 and not entries_only:
+                if scale == 5 and multiple == 0 and choose_sale is not None:
                     for target in (3, 5):
                         fixed, _, _ = run(
                             rows,
@@ -610,6 +610,7 @@ def record_matrix(rows, matrix, variants, schedules, tape, delay, cutoff, exit_j
                             delay=delay,
                             starting_cash=None,
                             fixed_entries=entries,
+                            choose_sale=choose_sale,
                         )
                         yield (
                             f"{variant.name}/{delay}m/{scale}x/{target}/matched-entries",
@@ -631,15 +632,15 @@ def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, i
             flush=True,
         )
 
+    choose_sale = None if entry_only else maker_lookup(tape)
+    replay_options = {"delay": delay, "progress": progress, "choose_sale": choose_sale}
     if len(shared_days) == len(rows):
-        matrix = run_matrix(rows, tape, arms, cutoff, delay=delay, progress=progress)
+        matrix = run_matrix(rows, tape, arms, cutoff, **replay_options)
         common = None
     else:
-        matrix, common = run_matrix(
-            rows, tape, arms, cutoff, delay=delay, shared=shared_days, progress=progress
-        )
+        matrix, common = run_matrix(rows, tape, arms, cutoff, shared=shared_days, **replay_options)
     for name, state, packages in record_matrix(
-        rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, entry_only
+        rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, choose_sale
     ):
         result[name] = {"all_available": results_for(state, packages, cutoff)}
         if include_ledger:
@@ -651,7 +652,7 @@ def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, i
                 ledger[name]["shared_partitions"] = ledger[name]["all_available"]
     else:
         for name, state, packages in record_matrix(
-            rows, common, variants, schedules, tape, delay, cutoff, exit_jobs, entry_only
+            rows, common, variants, schedules, tape, delay, cutoff, exit_jobs, choose_sale
         ):
             result[name]["shared_partitions"] = results_for(state, packages, cutoff)
             if include_ledger:

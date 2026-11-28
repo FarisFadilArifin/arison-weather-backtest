@@ -220,18 +220,12 @@ def execute(intent, books, at):
     return shares, levels, costs(levels, intent.token.terms.fee_rate)
 
 
-def maker_sale(tape, token, started, cutoff, shares, vwap, multiple):
-    terms = token.terms
-    target = (vwap * multiple / terms.tick).to_integral_value(rounding="ROUND_CEILING") * terms.tick
-    qty = (shares / 2).quantize(LOT, rounding="ROUND_FLOOR")
-    stop = min(filter(None, (cutoff, token.closed, token.settled)))
-    if target >= ONE or qty < terms.minimum or started + LATENCY >= stop:
-        return None, "ineligible"
+def scan_maker_sale(tape, asset, started, stop, target, qty):
     books = Books()
     due = started + LATENCY
     resting = None
     saw_depth = False
-    rows = tape.events((token.asset,), started - AGE, stop, depth_only=True)
+    rows = tape.events((asset,), started - AGE, stop, depth_only=True)
     for at, batch in receipt_batches(rows, due):
         book = None
         for row in batch:
@@ -248,9 +242,27 @@ def maker_sale(tape, token, started, cutoff, shares, vwap, multiple):
             return (at, qty, target), "sold"
     if not saw_depth:
         return None, "exit_depth_unknown"
-    if not tape.covers((token.asset,), started - AGE, stop, exit=True):
+    if not tape.covers((asset,), started - AGE, stop, exit=True):
         return None, "exit_depth_incomplete"
     return None, "unfilled"
+
+
+def maker_sale(tape, token, started, cutoff, shares, vwap, multiple, *, scan=None):
+    terms = token.terms
+    target = (vwap * multiple / terms.tick).to_integral_value(rounding="ROUND_CEILING") * terms.tick
+    qty = (shares / 2).quantize(LOT, rounding="ROUND_FLOOR")
+    stop = min(filter(None, (cutoff, token.closed, token.settled)))
+    if target >= ONE or qty < terms.minimum or started + LATENCY >= stop:
+        return None, "ineligible"
+    if scan is None:
+        return scan_maker_sale(tape, token.asset, started, stop, target, qty)
+    return scan(token.asset, started, stop, target, qty)
+
+
+def maker_lookup(tape):
+    # Identical executable orders can come from independently funded arms and overlays.
+    scan = lru_cache(maxsize=65_536)(partial(scan_maker_sale, tape))
+    return partial(maker_sale, tape, scan=scan)
 
 
 @dataclass
@@ -310,6 +322,7 @@ def run(
     delay=0,
     starting_cash=D(1000),
     fixed_entries=None,
+    choose_sale=None,
 ):
     if fixed_entries is None:
         return run_matrix(
@@ -319,19 +332,29 @@ def run(
             cutoff,
             delay=delay,
             starting_cash=starting_cash,
+            choose_sale=choose_sale,
         )[arm_key(variant, scale, exit_multiple)]
     state = Portfolio(exit_multiple, starting_cash)
     sequence = count()
     for entry in fixed_entries:
         at, package, intent, fill = entry
         state.advance(at)
-        record(state, tape, at, package, intent, fill, cutoff, sequence)
+        record(state, tape, at, package, intent, fill, cutoff, sequence, choose_sale=choose_sale)
     state.advance(cutoff)
     return state, [], fixed_entries
 
 
 def run_matrix(
-    rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000), shared=None, progress=None
+    rows,
+    tape,
+    arms,
+    cutoff,
+    *,
+    delay=0,
+    starting_cash=D(1000),
+    shared=None,
+    progress=None,
+    choose_sale=None,
 ):
     """Share archive decoding across arms with independently funded portfolios."""
     names = ("full",) if shared is None else ("full", "shared")
@@ -341,7 +364,8 @@ def run_matrix(
         for variant, scale, multiple in arms
     ]
     results = {key: (Portfolio(multiple, starting_cash), [], []) for key, _, _, multiple in regimes}
-    choose_sale = lru_cache(maxsize=4096)(partial(maker_sale, tape))
+    if choose_sale is None:
+        choose_sale = maker_lookup(tape)
     sequence = count()
     queue = []
     cash_waiters = defaultdict(dict)
