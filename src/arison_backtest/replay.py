@@ -228,7 +228,7 @@ def scan_maker_sale(tape, asset, started, stop, target, qty):
     saw_depth = False
     maker_books = getattr(tape, "maker_books", None)
     rows = (
-        maker_books(asset, started - AGE, stop)
+        maker_books(asset, started - AGE, stop, target)
         if maker_books is not None
         else tape.events((asset,), started - AGE, stop, depth_only=True)
     )

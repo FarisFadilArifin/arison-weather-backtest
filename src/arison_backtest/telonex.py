@@ -18,13 +18,29 @@ import httpx
 from filelock import FileLock, Timeout
 
 from .inputs import sha
-from .model import ONE, ZERO, Book, number
+from .model import ONE, ZERO, Book, D, number
 
 API = "https://api.telonex.io/v1"
 CHANNELS = ("book_snapshot_full", "book_snapshot_25", "book_snapshot_5", "quotes")
 REQUIRED = ("asset_id", "timestamp_us", "local_timestamp_us")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 RETRYABLE_HTTP = (429, 500, 502, 503, 504)
+# Pruning is valid for maker matching only, since quotes below the target can
+# establish resting time but cannot fill the order. Keep malformed ladders for
+# the normal validation. Round the pruning threshold down to the SQL scale.
+MAKER_PRICE_QUANTUM = D("1e-9")
+MAKER_BIDS = r"""
+    CASE WHEN bids IS NOT NULL
+        AND list_max(list_transform(bids, entry -> try_cast(entry.price AS DECIMAL(18,9)))) < ?
+        AND list_unique(list_transform(bids, entry -> try_cast(entry.price AS DECIMAL(18,9))))
+            = len(bids)
+        AND list_bool_and(list_transform(bids, entry -> coalesce(
+            regexp_full_match(cast(entry.price AS VARCHAR), '[0-9]{1,9}(\.[0-9]{1,9})?')
+            AND regexp_full_match(cast(entry.size AS VARCHAR), '[0-9]{1,18}(\.[0-9]{1,18})?'),
+            false
+        )))
+    THEN '[]'::JSON ELSE cast(bids AS JSON) END
+"""
 
 
 class TransferInterrupted(RuntimeError):
@@ -347,6 +363,9 @@ def publish_partition(client, signed, root, path, asset, retain, min_free_bytes)
         subset.unlink(missing_ok=True)
 
 
+level_number = lru_cache(maxsize=16_384, typed=True)(number)
+
+
 def levels(raw, *, bid):
     if raw is None:
         return None
@@ -362,7 +381,7 @@ def levels(raw, *, bid):
             price, size = level
         if price is None or size is None:
             continue
-        price, size = number(price), number(size)
+        price, size = level_number(price), level_number(size)
         if ZERO < price < ONE and size > ZERO:
             result.append((price, size))
     if len({p for p, _ in result}) != len(result):
@@ -389,8 +408,8 @@ class ArchivedLevels:
     def available(self):
         for level in self.decoded:
             price, size = level["price"], level["size"]
-            if price is not None and size is not None and ZERO < number(price) < ONE:
-                if number(size) > ZERO:
+            if price is not None and size is not None and ZERO < level_number(price) < ONE:
+                if level_number(size) > ZERO:
                     return True
         return False
 
@@ -566,10 +585,14 @@ class Tape:
             )
         )
 
-    def maker_books(self, asset, start, stop):
-        return self.events((asset,), start, stop, depth_only=True, include_asks=False)
+    def maker_books(self, asset, start, stop, target):
+        return self.events(
+            (asset,), start, stop, depth_only=True, include_asks=False, maker_target=target
+        )
 
-    def events(self, assets, start, stop, depth_only=False, *, include_asks=True):
+    def events(
+        self, assets, start, stop, depth_only=False, *, include_asks=True, maker_target=None
+    ):
         paths = self.files(assets, start, stop, depth_only)
         if not paths:
             return
@@ -588,13 +611,18 @@ class Tape:
                 p.parent.parent.name != "quotes" for p in paths
             ):
                 ask_projection = "cast(asks AS JSON)" if include_asks else "NULL"
+                bid_projection = MAKER_BIDS if maker_target is not None else "cast(bids AS JSON)"
+                bindings = params
+                if maker_target is not None:
+                    threshold = maker_target.quantize(MAKER_PRICE_QUANTUM, rounding="ROUND_FLOOR")
+                    bindings = [threshold, *params]
                 try:
                     cursor = con.execute(
                         "SELECT asset_id, local_timestamp_us, timestamp_us, "
-                        f"cast(bids AS JSON), {ask_projection} "
+                        f"{bid_projection}, {ask_projection} "
                         + source
                         + "ORDER BY local_timestamp_us, timestamp_us, asset_id, filename",
-                        params,
+                        bindings,
                     )
                 except duckdb.BinderException:
                     pass
@@ -605,7 +633,7 @@ class Tape:
                                 asset,
                                 stamp(received),
                                 stamp(venue),
-                                ArchivedLevels(bids, bid=True) if bids is not None else None,
+                                archived_bids(bids),
                                 ArchivedLevels(asks, bid=False) if asks is not None else None,
                                 True,
                             )
@@ -633,3 +661,9 @@ class Tape:
                         side(row, "ask", depth=depth) if include_asks else None,
                         depth,
                     )
+
+
+def archived_bids(raw):
+    if raw is None:
+        return None
+    return () if raw == "[]" else ArchivedLevels(raw, bid=True)

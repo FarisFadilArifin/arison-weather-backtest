@@ -9,6 +9,7 @@ from filelock import Timeout
 
 from arison_backtest import telonex
 from arison_backtest.inputs import sha
+from arison_backtest.model import D
 from arison_backtest.telonex import Tape, TransferInterrupted, cache_path, fetch, micros
 
 DAY = date(2026, 1, 19)
@@ -66,13 +67,27 @@ def test_partition_clips_resumes_and_does_not_forward_key(tmp_path):
     assert len(books) == 3
     assert books[-1].received == START + timedelta(seconds=8)
     assert books[0].depth
-    maker_books = list(tape.maker_books("123", START, START + timedelta(seconds=10)))
+    maker_books = list(tape.maker_books("123", START, START + timedelta(seconds=10), D(".40")))
     assert [(book.received, tuple(book.bids)) for book in maker_books] == [
         (book.received, tuple(book.bids)) for book in books
     ]
     assert all(book.asks is None for book in maker_books)
+    pruned = list(tape.maker_books("123", START, START + timedelta(seconds=10), D(".41")))
+    assert [book.received for book in pruned] == [book.received for book in books]
+    assert all(book.bids == () for book in pruned)
     assert tape.evidence()["partitions"] == 1
     assert tape.evidence()["verified_generations"] == 2
+
+
+def test_maker_projection_keeps_duplicate_prices_for_validation():
+    with duckdb.connect() as con:
+        pruned = con.execute(
+            "SELECT " + telonex.MAKER_BIDS + " FROM (SELECT ["
+            "{price: '0.4', size: '10'}, {price: '0.40', size: '20'}] AS bids)",
+            [D(".50")],
+        ).fetchone()[0]
+    with pytest.raises(ValueError, match="Duplicate order-book price level"):
+        tuple(telonex.ArchivedLevels(pruned, bid=True))
 
 
 def test_legacy_receipt_and_exact_window_coverage(tmp_path):
