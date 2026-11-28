@@ -301,6 +301,24 @@ def assets_for(forecast, market, variants):
     return unique
 
 
+def check_entry_depth(tape, eligible, windows):
+    statuses, present, usable = {}, set(), False
+    for delay, (opening, closing) in windows.items():
+        if opening >= closing:
+            statuses[delay] = "forecast_after_deadline"
+            continue
+        start = opening - AGE
+        complete = tape.covers(eligible, start, closing)
+        available = complete or bool(tape.files(eligible, start, closing, True))
+        statuses[delay] = (
+            "partitions_present" if complete else ("partial" if available else "missing")
+        )
+        if complete:
+            present.add(delay)
+        usable |= available
+    return statuses, present, usable
+
+
 def load_study(args, tape, *, assess_depth=True):
     inputs, rejected, actuals = forecasts(args.forecast)
     requested_days = scope(args)
@@ -310,6 +328,7 @@ def load_study(args, tape, *, assess_depth=True):
     official = combine(args.oracle)
     catalogued = read(args.catalog)["markets"] if args.catalog else {}
     coverage = []
+    depth_tasks = []
     markets, shared = [], defaultdict(set)
     requests = defaultdict(list)
     skill = defaultdict(lambda: [0, 0, 0, ZERO, defaultdict(lambda: [0, ZERO, 0])])
@@ -377,35 +396,56 @@ def load_study(args, tape, *, assess_depth=True):
         record["payouts"] = (
             "complete" if all(t.payout is not None for t in eligible.values()) else "incomplete"
         )
-        statuses = {}
-        usable = False
-        for delay in args.delay:
-            opening, closing = forecast.window(delay)
+        windows = {delay: forecast.window(delay) for delay in args.delay}
+        for opening, closing in windows.values():
             if opening >= closing:
-                statuses[delay] = "forecast_after_deadline"
                 continue
             start = opening - AGE
-            if assess_depth:
-                complete = tape.covers(eligible, start, closing)
-                available = bool(tape.files(eligible, start, closing, True))
-                statuses[delay] = (
-                    "partitions_present" if complete else ("partial" if available else "missing")
-                )
-                if complete and record["fees"] == record["payouts"] == "complete":
-                    shared[delay].add((station, day))
-                usable |= available
-            else:
-                statuses[delay] = "planned"
             for asset in eligible:
                 for partition in utc_days(start, closing):
                     window = partition_window(start, closing, partition)
                     requests[asset, partition, tape.depth_channel].append(window)
                     if args.quotes:
                         requests[asset, partition, "quotes"].append(window)
+        if assess_depth:
+            depth_tasks.append((record, forecast, market, eligible, windows))
+        else:
+            statuses = {
+                delay: "planned" if opening < closing else "forecast_after_deadline"
+                for delay, (opening, closing) in windows.items()
+            }
+            record["entry_depth_by_delay"] = statuses
+            record["entry_depth"] = statuses[args.delay[0]]
+
+    def check(task):
+        _, _, _, eligible, windows = task
+        return check_entry_depth(tape, eligible, windows)
+
+    def collect(task, result):
+        record, forecast, market, _, _ = task
+        statuses, present, usable = result
         record["entry_depth_by_delay"] = statuses
         record["entry_depth"] = statuses[args.delay[0]]
+        if record["fees"] == record["payouts"] == "complete":
+            for delay in present:
+                shared[delay].add((forecast.station, forecast.day))
         if usable:
             markets.append((forecast, market))
+
+    workers = min(getattr(args, "replay_workers", 1), len(depth_tasks))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = pool.map(check, depth_tasks)
+            for index, (task, result) in enumerate(zip(depth_tasks, results, strict=True), 1):
+                collect(task, result)
+                if index % 100 == 0 or index == len(depth_tasks):
+                    print(
+                        json.dumps({"days_validated": index, "days_planned": len(depth_tasks)}),
+                        flush=True,
+                    )
+    else:
+        for task in depth_tasks:
+            collect(task, check(task))
     return coverage, markets, shared, requests, score_report(skill)
 
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import cached_property, lru_cache
 from pathlib import Path
+from threading import local
 from urllib.parse import urlsplit
 
 import duckdb
@@ -426,13 +427,17 @@ class Tape:
         self.root = Path(root)
         self.depth_channel = depth_channel
         self._seen = set()
+        self._window_connections = local()
         self._clock_groups = lru_cache(maxsize=65_536)(self._read_clock_groups)
         self._window_has_rows = lru_cache(maxsize=131_072)(self._scan_window)
 
-    @cached_property
+    @property
     def _window_db(self):
-        database = duckdb.connect(config={"threads": 1})
-        database.execute("PRAGMA disable_progress_bar")
+        database = getattr(self._window_connections, "database", None)
+        if database is None:
+            database = duckdb.connect(config={"threads": 1})
+            database.execute("PRAGMA disable_progress_bar")
+            self._window_connections.database = database
         return database
 
     def _partition(self, asset, day, channel):
