@@ -134,9 +134,14 @@ try {
             (Join-Path $data 'oracle-full.json'),
             'config/awc-templates.json'
         )
+        $savedHashes = @{}
+        foreach ($entry in $saved.input_evidence.file_sha256.GetEnumerator()) {
+            $savedHashes[[IO.Path]::GetFullPath($entry.Key, (Get-Location).Path)] = $entry.Value
+        }
         foreach ($sourceFile in $sourceFiles) {
-            if ((Get-FileHash -LiteralPath $sourceFile -Algorithm SHA256).Hash -ne
-                $saved.input_evidence.file_sha256[$sourceFile]) {
+            $sourcePath = [IO.Path]::GetFullPath($sourceFile, (Get-Location).Path)
+            if ((Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash -ne
+                $savedHashes[$sourcePath]) {
                 throw "The saved entry study input has changed: $sourceFile"
             }
         }
