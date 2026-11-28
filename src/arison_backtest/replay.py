@@ -31,6 +31,7 @@ class Package:
     deadline: object
     selected: tuple = ()
     choices: tuple = ()
+    watch_index: int | None = None
     next_check: object = None
     queued_check: object = None
     pending: bool = False
@@ -73,7 +74,7 @@ class Books:
         self.depth = {}
         self.order_time = None
         self.orders = {}
-        self.open_packages = 0
+        self.open_packages = set()
 
     def update(self, book):
         previous = self.quotes.get(book.asset)
@@ -392,9 +393,10 @@ def run_matrix(
         return at + LATENCY <= cutoff and at + LATENCY < package.deadline
 
     def request_check(key, package, books, at):
-        at = max(at, package.next_check)
-        if package.queued_check is not None and package.queued_check <= at:
+        queued = package.queued_check
+        if queued is not None and (queued <= at or queued <= package.next_check):
             return
+        at = max(at, package.next_check)
         if not completed(package) and eligible_time(package, at):
             package.queued_check = at
             push(at, 3, "check", (key, package, books))
@@ -428,8 +430,9 @@ def run_matrix(
                     package.last_reason = "no_candidate"
                     package.reasons["no_candidate"] += 1
                     continue
+                package.watch_index = len(cohort)
                 for token in tokens:
-                    watchers[token.asset].add(len(cohort))
+                    watchers[token.asset].add(package.watch_index)
                 cohort.append((key, package))
                 boundaries = {
                     when
@@ -440,7 +443,7 @@ def run_matrix(
                 for when in sorted(boundaries):
                     push(when, 2, "wake", (key, package, books))
             if cohort:
-                books.open_packages = len(cohort)
+                books.open_packages.update(range(len(cohort)))
                 iterator = receipt_batches(tape.events(watchers, opening - AGE, closing), opening)
                 stream(watchers, cohort, books, iterator)
             continue
@@ -485,7 +488,7 @@ def run_matrix(
                             cash_events.add(event_key)
                             push(when, 2, "cash", key)
             if completed(package):
-                books.open_packages -= 1
+                books.open_packages.remove(package.watch_index)
             if (
                 previously_available is not None
                 and state.cash - state.reserved > previously_available
@@ -512,7 +515,11 @@ def run_matrix(
             for book in data:
                 if books.update(book):
                     changed.update(watchers[book.asset])
-            visiting = range(len(cohort)) if at == cohort[0][1].opening else sorted(changed)
+            visiting = (
+                range(len(cohort))
+                if at == cohort[0][1].opening
+                else sorted(changed.intersection(books.open_packages))
+            )
             for index in visiting:
                 key, package = cohort[index]
                 request_check(key, package, books, at)
