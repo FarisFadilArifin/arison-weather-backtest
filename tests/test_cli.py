@@ -53,6 +53,9 @@ def test_shared_delays_replay_the_intersection_with_independent_cash(tmp_path, m
     class Tape:
         depth_channel = "book_snapshot_full"
 
+        def evidence(self):
+            return {}
+
         def events(self, assets, start, stop):
             return (
                 book for book in books if book.asset in assets and start <= book.received < stop
@@ -88,3 +91,7 @@ def test_shared_delays_replay_the_intersection_with_independent_cash(tmp_path, m
         assert regime["all_available"]["breakdown"]["EGLC"]["buys"] == 1
         assert regime["shared_partitions"]["breakdown"]["KLGA"]["buys"] == 1
         assert "EGLC" not in regime["shared_partitions"]["breakdown"]
+        checkpoint = json.loads((tmp_path / "study.windows" / f"{delay}.json").read_bytes())
+        assert checkpoint["entry_delay_minutes"] == delay
+        assert checkpoint["common_station_days"] == 1
+        assert checkpoint["variants"][f"yes1-60/{delay}m/1x/settle/portfolio"] == regime

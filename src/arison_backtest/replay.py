@@ -71,6 +71,9 @@ class Books:
     def __init__(self):
         self.quotes = {}
         self.depth = {}
+        self.order_time = None
+        self.orders = {}
+        self.open_packages = 0
 
     def update(self, book):
         previous = self.quotes.get(book.asset)
@@ -85,6 +88,8 @@ class Books:
             self.depth[book.asset] = book
         if previous is None or (book.venue, not book.depth) >= (previous.venue, not previous.depth):
             self.quotes[book.asset] = book
+        if self.orders:
+            self.orders.clear()
         return True
 
     def bid(self, asset, at):
@@ -98,7 +103,13 @@ class Books:
         quote = self.quotes.get(asset)
         if not book or not book.fresh(at):
             return None
-        if quote and quote.fresh(at) and quote.venue >= book.venue and quote.asks is not None:
+        if (
+            quote is not book
+            and quote
+            and quote.fresh(at)
+            and quote.venue >= book.venue
+            and quote.asks is not None
+        ):
             # A later BBO change can disprove old depth but cannot add depth.
             if (quote.asks or ())[:1] != (book.asks or ())[:1]:
                 return None
@@ -159,6 +170,16 @@ def plan(package, books, at):
 
 
 def quote_entry(token, books, at, scale):
+    if books.order_time != at:
+        books.order_time = at
+        books.orders.clear()
+    key = token.asset, scale
+    if key not in books.orders:
+        books.orders[key] = quote_entry_at(token, books, at, scale)
+    return books.orders[key]
+
+
+def quote_entry_at(token, books, at, scale):
     if token.terms.fee_rate is None:
         return "fee_unknown", None
     if at < token.terms.opened or entry_closed(token, at):
@@ -309,12 +330,17 @@ def run(
     return state, [], fixed_entries
 
 
-def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
+def run_matrix(
+    rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000), shared=None, progress=None
+):
     """Share archive decoding across arms with independently funded portfolios."""
-    results = {
-        arm_key(variant, scale, multiple): (Portfolio(multiple, starting_cash), [], [])
+    names = ("full",) if shared is None else ("full", "shared")
+    regimes = [
+        ((name, *arm_key(variant, scale, multiple)), variant, scale, multiple)
+        for name in names
         for variant, scale, multiple in arms
-    }
+    ]
+    results = {key: (Portfolio(multiple, starting_cash), [], []) for key, _, _, multiple in regimes}
     choose_sale = lru_cache(maxsize=4096)(partial(maker_sale, tape))
     sequence = count()
     queue = []
@@ -322,6 +348,7 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
     cash_events = set()
     openings = iter(sorted(rows, key=lambda row: (row[0].window(delay)[0], row[0].station)))
     upcoming = next(openings, None)
+    scanned = 0
 
     def push(at, priority, tag, payload):
         heappush(queue, (at, priority, next(sequence), tag, payload))
@@ -336,12 +363,10 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
         return at + LATENCY <= cutoff and at + LATENCY < package.deadline
 
     def request_check(key, package, books, at):
-        if completed(package):
-            return
         at = max(at, package.next_check)
-        if not eligible_time(package, at):
+        if package.queued_check is not None and package.queued_check <= at:
             return
-        if package.queued_check is None or at < package.queued_check:
+        if not completed(package) and eligible_time(package, at):
             package.queued_check = at
             push(at, 3, "check", (key, package, books))
 
@@ -356,12 +381,17 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
         if upcoming and (not queue or upcoming[0].window(delay)[0] <= queue[0][0]):
             forecast, market = upcoming
             upcoming = next(openings, None)
+            scanned += 1
+            if progress and (scanned % 100 == 0 or not upcoming):
+                progress(scanned)
             opening, closing = forecast.window(delay)
             if opening >= closing or opening > cutoff:
                 continue
             cohort, watchers, books = [], defaultdict(set), Books()
-            for variant, scale, multiple in arms:
-                key = arm_key(variant, scale, multiple)
+            common_day = shared is not None and (forecast.station, forecast.day) in shared
+            for key, variant, scale, _ in regimes:
+                if key[0] == "shared" and not common_day:
+                    continue
                 package = prepare(forecast, market, variant, scale, delay)
                 results[key][1].append(package)
                 tokens = package.unfilled_tokens()
@@ -381,6 +411,7 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
                 for when in sorted(boundaries):
                     push(when, 2, "wake", (key, package, books))
             if cohort:
+                books.open_packages = len(cohort)
                 iterator = receipt_batches(tape.events(watchers, opening - AGE, closing), opening)
                 stream(watchers, cohort, books, iterator)
             continue
@@ -424,6 +455,8 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
                         if event_key not in cash_events:
                             cash_events.add(event_key)
                             push(when, 2, "cash", key)
+            if completed(package):
+                books.open_packages -= 1
             if (
                 previously_available is not None
                 and state.cash - state.reserved > previously_available
@@ -442,7 +475,7 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
             continue
         if tag == "market":
             watchers, cohort, books, iterator, data = payload
-            if all(completed(package) for _, package in cohort):
+            if not books.open_packages:
                 iterator.close()
                 continue
             stream(watchers, cohort, books, iterator)
@@ -493,7 +526,10 @@ def run_matrix(rows, tape, arms, cutoff, *, delay=0, starting_cash=D(1000)):
 
     for state, _, entries in results.values():
         state.advance(cutoff)
-    return results
+    full = {key[1:]: value for key, value in results.items() if key[0] == "full"}
+    if shared is None:
+        return full
+    return full, {key[1:]: value for key, value in results.items() if key[0] == "shared"}
 
 
 def completed(package):

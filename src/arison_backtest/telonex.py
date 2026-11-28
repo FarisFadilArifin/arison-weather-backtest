@@ -375,15 +375,23 @@ class ArchivedLevels:
 
     @cached_property
     def parsed(self):
-        return levels(self.rows, bid=self.bid)
+        return levels(self.decoded, bid=self.bid)
 
-    def __bool__(self):
-        for level in self.rows:
+    @cached_property
+    def decoded(self):
+        return json.loads(self.rows) if isinstance(self.rows, str) else self.rows
+
+    @cached_property
+    def available(self):
+        for level in self.decoded:
             price, size = level["price"], level["size"]
             if price is not None and size is not None and ZERO < number(price) < ONE:
                 if number(size) > ZERO:
                     return True
         return False
+
+    def __bool__(self):
+        return self.available
 
     def __len__(self):
         return len(self.parsed)
@@ -423,7 +431,9 @@ class Tape:
 
     @cached_property
     def _window_db(self):
-        return duckdb.connect(config={"threads": 1})
+        database = duckdb.connect(config={"threads": 1})
+        database.execute("PRAGMA disable_progress_bar")
+        return database
 
     def _partition(self, asset, day, channel):
         partition = verified_partition(
@@ -549,15 +559,47 @@ class Tape:
         paths = self.files(assets, start, stop, depth_only)
         if not paths:
             return
-        # DuckDB merges receipt order across tokens and channels. Use a separate
-        # connection per active market so portfolio iteration can interleave.
+        # Keep nested ladders in a compact scalar across the DuckDB/Python boundary.
+        # Most updates accumulate in the book without a fill or order decision.
+        params = [[str(p) for p in paths], micros(start), micros(stop)]
+        source = (
+            "FROM read_parquet(?, union_by_name=true, filename=true) "
+            "WHERE local_timestamp_us >= ? AND local_timestamp_us < ? "
+            "AND timestamp_us <= local_timestamp_us "
+            "AND local_timestamp_us - timestamp_us <= 2000000 "
+        )
         with duckdb.connect(config={"threads": 1}) as con:
+            con.execute("PRAGMA disable_progress_bar")
+            if self.depth_channel == "book_snapshot_full" and all(
+                p.parent.parent.name != "quotes" for p in paths
+            ):
+                try:
+                    cursor = con.execute(
+                        "SELECT asset_id, local_timestamp_us, timestamp_us, "
+                        "cast(bids AS JSON), cast(asks AS JSON) "
+                        + source
+                        + "ORDER BY local_timestamp_us, timestamp_us, asset_id, filename",
+                        params,
+                    )
+                except duckdb.BinderException:
+                    pass
+                else:
+                    while batch := cursor.fetchmany(512):
+                        for asset, received, venue, bids, asks in batch:
+                            yield Book(
+                                asset,
+                                stamp(received),
+                                stamp(venue),
+                                ArchivedLevels(bids, bid=True) if bids is not None else None,
+                                ArchivedLevels(asks, bid=False) if asks is not None else None,
+                                True,
+                            )
+                    return
             cursor = con.execute(
                 "SELECT *, contains(replace(filename, chr(92), '/'), '/quotes/') AS is_quote "
-                "FROM read_parquet(?, union_by_name=true, filename=true) "
-                "WHERE local_timestamp_us >= ? AND local_timestamp_us < ? "
-                "ORDER BY local_timestamp_us, timestamp_us, asset_id, is_quote, filename",
-                [[str(p) for p in paths], micros(start), micros(stop)],
+                + source
+                + "ORDER BY local_timestamp_us, timestamp_us, asset_id, is_quote, filename",
+                params,
             )
             keys = [col[0] for col in cursor.description]
             while batch := cursor.fetchmany(128):

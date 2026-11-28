@@ -6,7 +6,7 @@ import ipaddress
 import json
 import subprocess
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -618,52 +618,117 @@ def record_matrix(rows, matrix, variants, schedules, tape, delay, cutoff, exit_j
                         )
 
 
+def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, include_ledger):
+    result = {}
+    exit_jobs = defaultdict(list)
+    ledger = {}
+    schedules = ((1, (0,)), (5, (0,) if entry_only else (0, 3, 5)))
+    arms = [(v, scale, target) for v in variants for scale, exits in schedules for target in exits]
+
+    def progress(opened):
+        print(
+            json.dumps({"delay_running": delay, "days_opened": opened, "days_planned": len(rows)}),
+            flush=True,
+        )
+
+    if len(shared_days) == len(rows):
+        matrix = run_matrix(rows, tape, arms, cutoff, delay=delay, progress=progress)
+        common = None
+    else:
+        matrix, common = run_matrix(
+            rows, tape, arms, cutoff, delay=delay, shared=shared_days, progress=progress
+        )
+    for name, state, packages in record_matrix(
+        rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, entry_only
+    ):
+        result[name] = {"all_available": results_for(state, packages, cutoff)}
+        if include_ledger:
+            ledger[name] = {"all_available": state.fills}
+    if common is None:
+        for name, row in result.items():
+            row["shared_partitions"] = row["all_available"]
+            if include_ledger:
+                ledger[name]["shared_partitions"] = ledger[name]["all_available"]
+    else:
+        for name, state, packages in record_matrix(
+            rows, common, variants, schedules, tape, delay, cutoff, exit_jobs, entry_only
+        ):
+            result[name]["shared_partitions"] = results_for(state, packages, cutoff)
+            if include_ledger:
+                ledger[name]["shared_partitions"] = state.fills
+    return result, ledger, dict(exit_jobs)
+
+
+def replay_process(rows, shared_days, cache, depth, variants, delay, cutoff, entry_only, ledger):
+    tape = Tape(cache, depth)
+    replay = replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, ledger)
+    return *replay, tape.evidence()
+
+
+def completed_windows(args, rows, shared_days, tape, variants, cutoff):
+    workers = min(getattr(args, "replay_workers", 1), len(args.delay))
+    if workers == 1:
+        for delay in args.delay:
+            replay = replay_delay(
+                rows, shared_days, tape, variants, delay, cutoff, args.entry_only, bool(args.ledger)
+            )
+            yield delay, (*replay, None)
+        return
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        pending = {
+            pool.submit(
+                replay_process,
+                rows,
+                shared_days,
+                tape.root,
+                tape.depth_channel,
+                variants,
+                delay,
+                cutoff,
+                args.entry_only,
+                bool(args.ledger),
+            ): delay
+            for delay in args.delay
+        }
+        for future in as_completed(pending):
+            yield pending[future], future.result()
+
+
 def study(args, tape, coverage, rows, shared, jobs, skill, *, inventory=False):
     cutoff = args.cutoff or datetime.combine(args.end + timedelta(days=3), time(0), UTC)
     result = {}
     exit_jobs = defaultdict(list)
     ledger = {}
+    evidence = {}
     per_delay = {delay: shared[delay] for delay in args.delay}
     shared_days = set.intersection(*per_delay.values())
-    shared_rows = [row for row in rows if (row[0].station, row[0].day) in shared_days]
     variants = [] if inventory else selected_variants(args)
-    schedules = ((1, (0,)), (5, (0,) if args.entry_only else (0, 3, 5)))
-    arms = [(v, scale, exit) for v in variants for scale, exits in schedules for exit in exits]
-    for delay in args.delay:
-        if not arms:
-            break
-        matrix = run_matrix(rows, tape, arms, cutoff, delay=delay)
-        for name, state, packages in record_matrix(
-            rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, args.entry_only
+    if variants:
+        for delay, (window, fills, requests, source) in completed_windows(
+            args, rows, shared_days, tape, variants, cutoff
         ):
-            result[name] = {"all_available": results_for(state, packages, cutoff)}
-            if args.ledger:
-                ledger[name] = {"all_available": state.fills}
-        if len(shared_rows) == len(rows):
-            for name in result:
-                if f"/{delay}m/" in name:
-                    result[name]["shared_partitions"] = result[name]["all_available"]
-                    if args.ledger:
-                        ledger[name]["shared_partitions"] = ledger[name]["all_available"]
-        else:
-            del matrix
-            common = run_matrix(shared_rows, tape, arms, cutoff, delay=delay)
-            for name, state, packages in record_matrix(
-                shared_rows,
-                common,
-                variants,
-                schedules,
-                tape,
-                delay,
-                cutoff,
-                exit_jobs,
-                args.entry_only,
-            ):
-                result[name]["shared_partitions"] = results_for(state, packages, cutoff)
-                if args.ledger:
-                    ledger[name]["shared_partitions"] = state.fills
-            del common
-        print(json.dumps({"delay_completed": delay, "regimes": len(result)}), flush=True)
+            result.update(window)
+            ledger.update(fills)
+            for key, value in requests.items():
+                exit_jobs[key].extend(value)
+            if source:
+                evidence[delay] = source
+            if len(args.delay) > 1:
+                path = args.output.parent / f"{args.output.stem}.windows" / f"{delay}.json"
+                write(
+                    path,
+                    {
+                        "entry_delay_minutes": delay,
+                        "start": args.start,
+                        "end": args.end,
+                        "report_cutoff_utc": cutoff,
+                        "common_station_days": len(shared_days),
+                        "entry_only": args.entry_only,
+                        "variants": window,
+                        "telonex_evidence": source or tape.evidence(),
+                    },
+                )
+            print(json.dumps({"delay_completed": delay, "regimes": len(result)}), flush=True)
     counts = {
         name: dict(Counter(row[name] for row in coverage))
         for name in ("forecast", "market", "fees", "payouts", "entry_depth")
@@ -690,6 +755,8 @@ def study(args, tape, coverage, rows, shared, jobs, skill, *, inventory=False):
         "variants": result,
         "input_evidence": input_evidence(args, tape),
     }
+    if evidence:
+        report["input_evidence"]["window_telonex"] = dict(sorted(evidence.items()))
     write(args.output, report)
     if args.ledger:
         write(args.ledger, ledger)
@@ -765,6 +832,7 @@ def parser():
     cli.add_argument("--cutoff", type=instant)
     cli.add_argument("--limit", type=int, default=100)
     cli.add_argument("--workers", type=int, choices=range(1, 9), default=4)
+    cli.add_argument("--replay-workers", type=int, choices=range(1, 9), default=1)
     cli.add_argument("--min-free-gib", type=D, default=D(8))
     cli.add_argument("--depth", choices=CHANNELS[:-1], default=CHANNELS[0])
     cli.add_argument("--quotes", action="store_true")

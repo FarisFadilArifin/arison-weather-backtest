@@ -3,6 +3,8 @@ param(
     [string]$OutputDirectory = 'out/audited',
     [string]$StatusPath = 'out/campaign-status.json',
     [ValidateRange(1,8)][int]$Workers = 8,
+    [ValidateRange(1,8)][int]$ReplayWorkers = 1,
+    [string]$ResumeInventoryDirectory,
     [ValidateRange(1,30)][int]$MaxExitPasses = 10,
     [switch]$PlanOnly
 )
@@ -32,6 +34,7 @@ $inputs = @(
     '--oracle', (Join-Path $data 'oracle-full.json')
 ) + $cache
 $batch = @('--workers', "$Workers", '--limit', '50000') + $cache
+$replay = @('--replay-workers', "$ReplayWorkers") + $inputs
 
 function Set-Stage($Phase, $Details) {
     $state = [ordered]@{
@@ -77,21 +80,37 @@ try {
     throw "Could not lock this campaign's data directory. An existing supervisor may hold the lock."
 }
 try {
-    $plan = Invoke-Backtest 'Build entry acquisition plan' (@('plan','--output',$entryPlan) + $inputs)
-    if ($PlanOnly) {
-        Set-Stage 'Entry acquisition plan ready' @{ entry_plan = $entryPlan; planned = $plan.planned }
-        return
+    if ($ResumeInventoryDirectory -and !$PlanOnly) {
+        $prior = (Get-Item -LiteralPath $ResumeInventoryDirectory).FullName
+        $coverage = Join-Path $prior 'coverage.json'
+        $inventory = Get-Content -LiteralPath $coverage -Raw | ConvertFrom-Json
+        $previousLog = Get-Content -LiteralPath (Join-Path $prior 'campaign.log') -Raw
+        $verified = [regex]::Matches($previousLog, '(?m)^.*\] Verify entry acquisition\r?\n(\{[^\r\n]+\})')
+        if (!$verified.Count) { throw 'The saved inventory has no entry verification receipt.' }
+        $entries = $verified[-1].Groups[1].Value | ConvertFrom-Json
+        if ($entries.planned -ne $inventory.entry_partitions_planned -or
+            [int]$entries.unverified -ne 0 -or
+            [int]$entries.verified + [int]$entries.missing -ne [int]$entries.planned) {
+            throw 'The saved entry acquisition verification is incomplete.'
+        }
+        Set-Stage 'Reuse verified entry acquisition' $entries
+        Add-Content -LiteralPath $log -Value "[$(Get-Date -Format o)] Reuse verified entry acquisition from $prior"
+    } else {
+        $plan = Invoke-Backtest 'Build entry acquisition plan' (@('plan','--output',$entryPlan) + $inputs)
+        if ($PlanOnly) {
+            Set-Stage 'Entry acquisition plan ready' @{ entry_plan = $entryPlan; planned = $plan.planned }
+            return
+        }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $null = Invoke-Backtest "Entry acquisition attempt $attempt" (
+                @('acquire','--from-plan',$entryPlan) + $batch
+            )
+            $entries = Check-Acquisition 'Verify entry acquisition' '--from-plan' $entryPlan
+            if ([int]$entries.unverified -eq 0) { break }
+        }
+        $null = Invoke-Backtest 'Full coverage inventory' (@('inventory','--output',$coverage) + $inputs)
     }
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        $null = Invoke-Backtest "Entry acquisition attempt $attempt" (
-            @('acquire','--from-plan',$entryPlan) + $batch
-        )
-        $entries = Check-Acquisition 'Verify entry acquisition' '--from-plan' $entryPlan
-        if ([int]$entries.unverified -eq 0) { break }
-    }
-
-    $null = Invoke-Backtest 'Full coverage inventory' (@('inventory','--output',$coverage) + $inputs)
-    $null = Invoke-Backtest 'Entry study' (@('study','--entry-only','--output',$entryReport) + $inputs)
+    $null = Invoke-Backtest 'Entry study' (@('study','--entry-only','--output',$entryReport) + $replay)
     $current = $entryReport
     for ($pass = 1; $pass -le $MaxExitPasses; $pass++) {
         $exits = Check-Acquisition "Verify exit coverage before pass $pass" '--from-study' $current
@@ -101,7 +120,7 @@ try {
                 @('acquire-exits','--from-study',$current) + $batch
             )
         }
-        $null = Invoke-Backtest "Portfolio study pass $pass" (@('study','--output',$report) + $inputs)
+        $null = Invoke-Backtest "Portfolio study pass $pass" (@('study','--output',$report) + $replay)
         $current = $report
     }
     $exits = Check-Acquisition 'Verify final exit requests' '--from-study' $report
