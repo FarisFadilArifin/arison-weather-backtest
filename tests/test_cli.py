@@ -1,6 +1,8 @@
 import json
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import date, timedelta
+from threading import Event
 from types import SimpleNamespace
 
 from arison_backtest import cli
@@ -16,6 +18,37 @@ from arison_backtest.model import (
     local,
 )
 from arison_backtest.replay import run_matrix
+
+
+def test_downloader_refills_idle_workers_within_the_new_partition_limit(
+    tmp_path, monkeypatch, capsys
+):
+    day = date(2026, 7, 15)
+    third_started = Event()
+    requested = []
+
+    def fetch(_web, _cache, asset, *_):
+        requested.append(asset)
+        if asset == "1":
+            assert third_started.wait(timeout=3)
+        if asset == "3":
+            third_started.set()
+        return {"status": "available", "bytes": 10}, asset != "2"
+
+    monkeypatch.setattr(cli, "key_from_env", lambda: "synthetic")
+    monkeypatch.setattr(cli, "client", nullcontext)
+    monkeypatch.setattr(cli, "fetch", fetch)
+    args = SimpleNamespace(cache=tmp_path, min_free_gib=0, workers=2, limit=2)
+    jobs = {(asset, day, "book_snapshot_full"): [] for asset in ("1", "2", "3", "4")}
+    cli.download(args, jobs)
+    assert sorted(requested) == ["1", "2", "3"]
+    assert json.loads(capsys.readouterr().out) == {
+        "planned": 4,
+        "processed": 3,
+        "new_partitions": 2,
+        "available": 3,
+        "bytes": 20,
+    }
 
 
 def test_shared_delays_replay_the_intersection_with_independent_cash(tmp_path, monkeypatch):

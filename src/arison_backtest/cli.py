@@ -6,11 +6,16 @@ import ipaddress
 import json
 import subprocess
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -534,11 +539,19 @@ def download(args, jobs):
             except TransferInterrupted:
                 return {"status": "transfer_interrupted"}, False
 
-        while new_files < args.limit:
-            batch = tuple(islice(ordered, min(args.workers, args.limit - new_files)))
-            if not batch:
+        pending = set()
+        while True:
+            # An in-flight job may each publish a receipt, so reserve its place in the limit.
+            while len(pending) < min(args.workers, args.limit - new_files):
+                job = next(ordered, None)
+                if job is None:
+                    break
+                pending.add(pool.submit(transfer, job))
+            if not pending:
                 break
-            for receipt, new in pool.map(transfer, batch):
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in finished:
+                receipt, new = future.result()
                 processed += 1
                 received[receipt["status"]] += 1
                 if new:

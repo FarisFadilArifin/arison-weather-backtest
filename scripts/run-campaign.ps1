@@ -5,6 +5,7 @@ param(
     [ValidateRange(1,8)][int]$Workers = 8,
     [ValidateRange(1,8)][int]$ReplayWorkers = 1,
     [string]$ResumeInventoryDirectory,
+    [switch]$ResumeEntryStudy,
     [ValidateRange(1,30)][int]$MaxExitPasses = 10,
     [switch]$PlanOnly
 )
@@ -22,6 +23,9 @@ $entryPlan = Join-Path $output 'entry-plan.json'
 $coverage = Join-Path $output 'coverage.json'
 $entryReport = Join-Path $output 'entry-study.json'
 $report = Join-Path $output 'study.json'
+if ($ResumeEntryStudy -and (!$ResumeInventoryDirectory -or $PlanOnly)) {
+    throw '-ResumeEntryStudy requires a verified inventory and a full campaign run.'
+}
 $cache = @('--cache', (Join-Path $data 'telonex'))
 $forecastDirectory = Join-Path $data 'forecasts'
 $inputs = @(
@@ -110,7 +114,37 @@ try {
         }
         $null = Invoke-Backtest 'Full coverage inventory' (@('inventory','--output',$coverage) + $inputs)
     }
-    $null = Invoke-Backtest 'Entry study' (@('study','--entry-only','--output',$entryReport) + $replay)
+    if ($ResumeEntryStudy) {
+        $saved = Get-Content -LiteralPath $entryReport -Raw | ConvertFrom-Json -AsHashtable
+        if ($saved.start -ne $inventory.start -or $saved.end -ne $inventory.end -or
+            $saved.station_days -ne $inventory.station_days -or
+            $saved.common_station_days -ne $inventory.common_station_days -or
+            $saved.entry_partitions_planned -ne $inventory.entry_partitions_planned -or
+            ($saved.entry_delays_minutes -join ',') -ne '0,15,30,45,60' -or
+            $saved.variants.Count -ne 130 -or
+            @($saved.variants.Keys | Where-Object { $_ -notlike '*/settle/portfolio' }).Count) {
+            throw 'The saved entry study does not match the campaign scope.'
+        }
+        $sourceFiles = @(
+            (Join-Path $forecastDirectory 'historical-native.json'),
+            (Join-Path $forecastDirectory 'sealed-cdf.json'),
+            (Join-Path $forecastDirectory 'issued-roster.json'),
+            (Join-Path $forecastDirectory 'issued-november.json'),
+            (Join-Path $data 'catalog.json'),
+            (Join-Path $data 'oracle-full.json'),
+            'config/awc-templates.json'
+        )
+        foreach ($sourceFile in $sourceFiles) {
+            if ((Get-FileHash -LiteralPath $sourceFile -Algorithm SHA256).Hash -ne
+                $saved.input_evidence.file_sha256[$sourceFile]) {
+                throw "The saved entry study input has changed: $sourceFile"
+            }
+        }
+        Set-Stage 'Reuse completed entry study' @{ result = $entryReport; regimes = $saved.variants.Count }
+        Add-Content -LiteralPath $log -Value "[$(Get-Date -Format o)] Reuse completed entry study from $entryReport"
+    } else {
+        $null = Invoke-Backtest 'Entry study' (@('study','--entry-only','--output',$entryReport) + $replay)
+    }
     $current = $entryReport
     for ($pass = 1; $pass -le $MaxExitPasses; $pass++) {
         $exits = Check-Acquisition "Verify exit coverage before pass $pass" '--from-study' $current

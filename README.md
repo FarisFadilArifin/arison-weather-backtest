@@ -24,7 +24,7 @@ Publish derived aggregate findings and synthetic fixtures. The full study JSON, 
 
 The PowerShell campaign runner in `scripts/run-campaign.ps1` expects a data directory with `forecasts/historical-native.json`, `forecasts/sealed-cdf.json`, `forecasts/issued-roster.json`, `forecasts/issued-november.json`, `gamma/`, `catalog.json`, and `oracle-full.json`. Run it with `-DataRoot <directory>` to resume verified downloads and replay. Use `-PlanOnly` to generate the scope without acquiring data. The runner reports outstanding transfers separately from partitions the provider reported missing.
 
-Use `--replay-workers` with `study`, or `-ReplayWorkers` with the PowerShell campaign, to evaluate timing windows in independent processes. Multi-window studies save each completed timing under `<output-name>.windows/` before writing the combined report. The campaign can use `-ResumeInventoryDirectory <prior-output-directory>` after a verified inventory to start at the replay phase. Use the same forecast and market cache for the resumed campaign.
+Use `--replay-workers` with `study`, or `-ReplayWorkers` with the PowerShell campaign, to evaluate timing windows in independent processes. Multi-window studies save each completed timing under `<output-name>.windows/` before writing the combined report. The campaign can use `-ResumeInventoryDirectory <prior-output-directory>` after a verified inventory to start at the replay phase. Add `-ResumeEntryStudy` when the output directory already contains a completed `entry-study.json` to start with exit coverage. Use the same forecast and market cache for the resumed campaign.
 
 ## Strategy matrix
 
