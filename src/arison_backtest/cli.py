@@ -700,8 +700,10 @@ def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, i
     return result, ledger, dict(exit_jobs)
 
 
-def replay_process(rows, shared_days, cache, depth, variants, delay, cutoff, entry_only, ledger):
-    tape = Tape(cache, depth)
+def replay_process(
+    rows, shared_days, cache, depth, known_digests, variants, delay, cutoff, entry_only, ledger
+):
+    tape = Tape(cache, depth, known_digests=known_digests)
     replay = replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, ledger)
     return *replay, tape.evidence()
 
@@ -723,6 +725,7 @@ def completed_windows(args, rows, shared_days, tape, variants, cutoff):
                 shared_days,
                 tape.root,
                 tape.depth_channel,
+                tape.known_digests,
                 variants,
                 delay,
                 cutoff,

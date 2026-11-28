@@ -184,7 +184,7 @@ def valid_windows(value):
     )
 
 
-def verified_partition(path, asset, day, channel):
+def verified_partition(path, asset, day, channel, known_digests=None):
     receipt = path.with_suffix(".json")
     record = receipt_for(receipt, file_identity(receipt))
     if not record or (record.get("asset"), record.get("day"), record.get("channel")) != (
@@ -211,7 +211,10 @@ def verified_partition(path, asset, day, channel):
             return None
         path = generation_path(path, digest)
     identity = file_identity(path)
-    if not identity or identity[2] != record["bytes"] or verified_digest(path, identity) != digest:
+    if not identity or identity[2] != record["bytes"]:
+        return None
+    known = known_digests is not None and known_digests.get(path) == (identity, digest)
+    if not known and verified_digest(path, identity) != digest:
         return None
     return Partition(record, path, identity)
 
@@ -423,9 +426,10 @@ def side(row, name, *, depth):
 
 
 class Tape:
-    def __init__(self, root, depth_channel=CHANNELS[0]):
+    def __init__(self, root, depth_channel=CHANNELS[0], *, known_digests=None):
         self.root = Path(root)
         self.depth_channel = depth_channel
+        self.known_digests = {} if known_digests is None else known_digests
         self._seen = set()
         self._window_connections = local()
         self._clock_groups = lru_cache(maxsize=65_536)(self._read_clock_groups)
@@ -442,10 +446,12 @@ class Tape:
 
     def _partition(self, asset, day, channel):
         partition = verified_partition(
-            cache_path(self.root, asset, day, channel), asset, day, channel
+            cache_path(self.root, asset, day, channel), asset, day, channel, self.known_digests
         )
         if partition:
             row = partition.meta
+            if partition.path:
+                self.known_digests[partition.path] = (partition.identity, row["sha256"])
             windows = row.get("windows_us")
             self._seen.add(
                 (

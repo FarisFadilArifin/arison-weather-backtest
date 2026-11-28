@@ -98,10 +98,16 @@ def test_legacy_receipt_and_exact_window_coverage(tmp_path):
     assert not tape.covers(("123",), START, START)
     assert not tape.covers(iter(()), START, stop)
 
+    worker = Tape(tmp_path, known_digests=dict(tape.known_digests))
+    telonex.verified_digest.cache_clear()
+    assert worker.partition_status("123", DAY, CHANNEL) == "verified"
+    assert telonex.verified_digest.cache_info().misses == 0
+
     # Even same-size alterations change the generation from verified to unusable.
     contents = bytearray(path.read_bytes())
     contents[len(contents) // 2] ^= 1
     path.write_bytes(contents)
+    assert worker.partition_status("123", DAY, CHANNEL) == "unverified"
     assert tape.partition_status("123", DAY, CHANNEL) == "unverified"
     assert not tape.files(("123",), START, stop, depth_only=True)
 
