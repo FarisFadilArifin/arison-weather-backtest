@@ -24,27 +24,7 @@ CITIES = dict(
         "ZGGG:Guangzhou|ZGSZ:Shenzhen|ZSPD:Shanghai|ZUUU:Chengdu"
     ).split("|")
 )
-ASSIGNMENTS = {
-    code: [
-        "Top 2 · 80¢"
-        if code in ("ZBAA", "KDAL", "KHOU", "WMKK", "ZGSZ", "RJTT")
-        else "Top 1 · 60¢",
-        code in ("ZGSZ", "RJTT", "KLAX", "KAUS"),
-    ]
-    for code in (
-        "ZBAA",
-        "KDAL",
-        "KHOU",
-        "WMKK",
-        "ZGSZ",
-        "RJTT",
-        "RKSI",
-        "EGLC",
-        "KLAX",
-        "KAUS",
-        "EHAM",
-    )
-}
+YES_LABELS = {"yes1-60": "Top 1 · 60¢", "yes2-80": "Top 2 · 80¢"}
 PLOTLY = ROOT.parent / "arison-weather-backtest" / "out" / "detailed-report" / "plotly-bundle.js"
 ZERO = Decimal(0)
 
@@ -70,6 +50,7 @@ def gather(replay):
     manifest = read(replay / "manifest.json")
     scope_data = {}
     for scope, info in manifest["scopes"].items():
+        wallet_limited = scope == "picked" and info.get("starting_cash", 1000) is not None
         arms = defaultdict(list)
         jobs = [
             key
@@ -116,15 +97,23 @@ def gather(replay):
             unsettled = sum(p["unsettled_fills"] for p in parts)
             if not unsettled:
                 assert open_cost == ZERO
-            if scope == "picked":
+            if wallet_limited:
                 assert drawdown == Decimal(parts[0]["funding"]["drawdown"])
+                peak_funding = Decimal(parts[0]["funding"]["peak"])
+            elif scope == "picked":
+                # Cash required by executed fills is open cost minus realized profit.
+                # Combine both streams across shards before taking the peak.
+                cash_debits = {stamp: capital[stamp] - settlements[stamp] for stamp in capital.keys() | settlements.keys()}
+                peak_funding, _, _ = run_metrics(cash_debits)
+            else:
+                peak_funding = None
             compact[key] = {
                 "rows": [coerce(r, 2) for r in rows],
                 "groups": [coerce(r, 3) for r in groups],
                 "total": float(pnl),
                 "realized_drawdown": float(drawdown),
                 "peak_open": float(peak),
-                "peak_funding": float(parts[0]["funding"]["peak"]) if scope == "picked" else None,
+                "peak_funding": float(peak_funding) if peak_funding is not None else None,
                 "skips": dict(skips),
                 "unresolved": unsettled,
                 "unmatched": float(sum((Decimal(p["unmatched"]) for p in parts), ZERO)),
@@ -152,8 +141,17 @@ def saved_context(data, source, strict_picked):
     protocol_path = ROOT / "config" / "15m-roster-forward-validation-2026-12.json"
     protocol_bytes = protocol_path.read_bytes()
     protocol = json.loads(protocol_bytes)
-    assert set(protocol["portfolio"]["station_rules"]) == set(ASSIGNMENTS)
+    original_rules = protocol["portfolio"]["station_rules"]
+    picked = data["scopes"].get("picked", {})
+    rules = picked.get("assignments", original_rules)
+    if set(rules) != set(original_rules):
+        raise ValueError("The picked replay station roster differs from the report roster")
+    kuala_lumpur_top_one = rules["WMKK"] == ["yes1-60"]
+    reference = picked.get("arms", {}).get("large/reference")
+    if reference:
+        assert all(variant in rules[station] for variant, station, *_ in reference["groups"])
     data["selectionEvidence"] = {
+        "kualaLumpurTopOne": kuala_lumpur_top_one,
         "protocol": {
             "file": protocol_path.name,
             "bytes": base64.b64encode(protocol_bytes).decode("ascii"),
@@ -173,7 +171,10 @@ def saved_context(data, source, strict_picked):
                 "net": strict_arm["total"],
                 "spend": sum(row[3] for row in strict_arm["rows"]),
             }
-    data["cities"], data["assignments"] = CITIES, ASSIGNMENTS
+    data["cities"] = CITIES
+    data["assignments"] = {
+        code: [YES_LABELS[names[0]], "no-edge-10" in names] for code, names in rules.items()
+    }
 
 
 def money(value):
@@ -215,9 +216,11 @@ def build_print(data):
         if retrospective
         else ""
     )
-    entries = [
-        ("Live forecast period · November 1–24", issued["net"], issued["spend"]),
-    ]
+    revised = data["selectionEvidence"]["kualaLumpurTopOne"]
+    starting_cash = picked.get("starting_cash", 1000)
+    funding = "No cash limit" if starting_cash is None else f"${starting_cash:,} starting wallet"
+    issued_label = "November 1–24 · original roster" if revised else "Live forecast period · November 1–24"
+    entries = [(issued_label, issued["net"], issued["spend"])]
     if arm:
         entries.insert(0, ("Picked 11 historical replay", arm["total"], sum(r[3] for r in arm["rows"])))
     body = "".join(
@@ -263,6 +266,13 @@ def build_print(data):
     elif data["status"] != "complete":
         status = "<p class='note'>Replay in progress. Figures reflect completed batches.</p>"
     return_on_spend = entries[0][1] / entries[0][2] if entries[0][2] else 0
+    conclusion = (
+        "The updated roster uses Top 1 YES at 60¢ in Kuala Lumpur. Historical results informed this change. "
+        "The separate November check and the frozen forward test use the original Top 2 rule there."
+        if revised
+        else "Nine YES assignments came from the documented live roster. Two stations and four NO overlays were "
+        "chosen during research. See Selection evidence in the interactive report for the checks and frozen test."
+    )
     return f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Arison Weather | 15-minute findings</title>
 <style>
 @page {{ size:A4; margin:17mm 18mm; }} *{{box-sizing:border-box}} body{{font:11pt/1.5 'Segoe UI',Arial,sans-serif;color:#16343e;margin:0}}
@@ -278,12 +288,12 @@ td{{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}}ul{{m
 .take{{padding:11px 13px;background:#eaf3f1;border-left:3px solid #176b64}}footer{{margin-top:auto;text-align:right;color:#49646c;font-size:9pt}}
 </style><main>
 <section><header>Arison Weather · Picked 11 portfolio</header><h1>{return_on_spend:.1%} return on spend</h1>
-<p class="lead">30× YES / 120× NO · 15-minute entry delay · $1,000 starting wallet</p>{status}
+<p class="lead">30× YES / 120× NO · 15-minute entry delay · {funding}</p>{status}
 <article><h3>Portfolio results after fees</h3><table><thead><tr><th>Replay</th><td>Net P&amp;L</td><td>Return on spend</td></tr></thead><tbody>{body}</tbody></table>
 <p class="note">The historical replay has {picked.get("station_days", 0):,} station-days{picked_period}.{evidence} The live forecast period overlaps that history and uses simulated fills.</p></article>
 <article><h3>Historical P&amp;L by strategy</h3>{bars}</article>
 <article><h3>What thin books changed at 5×</h3><p>{liquidity}</p></article>
-<article class="take"><h3>Conclusion</h3><p>The replay made money overall and during November 1–24 using forecasts issued live. Nine YES assignments came from the documented live roster. Two stations and four NO overlays were chosen during research. See Selection evidence in the interactive report for the separate checks and the frozen forward test.</p></article>
+<article class="take"><h3>Conclusion</h3><p>{conclusion}</p></article>
 </section></main></html>"""
 
 

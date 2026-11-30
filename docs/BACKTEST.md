@@ -7,33 +7,34 @@ The release covers January 1 through November 24, 2026, by station-local market 
 | Sample | Station-days | Forecast inputs and settlement evidence |
 |---|---:|---|
 | Picked 11, full history | 2,160 | 1,986 reconstructed and 174 issued forecasts. 1,360 days used after-settlement matching. |
-| Picked 11, pre-entry settlement rules | 800 | Separate $1,000 wallet replay on Aug 23–Nov 24, with only rules verifiable before entry. |
-| Picked 11, model in production | 173 | Nov 1–24 with originally issued forecasts and simulated trades. These dates overlap the other samples and informed rule selection. |
+| Original picked 11, pre-entry settlement rules | 800 | Separate $1,000 wallet replay on Aug 23–Nov 24, with only rules verifiable before entry. |
+| Original picked 11, model in production | 173 | Nov 1–24 with originally issued forecasts and simulated trades. These dates overlap the other samples and informed rule selection. |
 | All 29, same coverage across settings | 3,679 | 3,210 reconstructed and 469 issued forecasts. 2,229 days used settlement rules verifiable before entry. |
 
-One station-day is one station on one market date. A verified station-day passed the archive, forecast, market, and settlement checks. It can have zero fills. The all-29 screen and picked 11 require different sets of order books. Each all-29 variant trades independently with unrestricted funding. The picked portfolio shares one simulated $1,000 wallet across every assigned strategy.
+One station-day is one station on one market date. A verified station-day passed the archive, forecast, market, and settlement checks. It can have zero fills. The all-29 screen and picked 11 require different sets of order books. Each all-29 variant trades independently. The current picked portfolio replays the assigned YES and NO rules together. Both views replay orders without a cash limit and still enforce executable liquidity, price caps and fees.
 
 ### Picked portfolio rules
 
 | Strategy | Stations |
 |---|---|
-| Top 2 YES · 80¢ combined | Beijing, Dallas, Houston, Kuala Lumpur, Shenzhen, Tokyo |
-| Top 1 YES · 60¢ | Austin, Amsterdam, London City, Los Angeles, Seoul–Incheon |
+| Top 2 YES · 80¢ combined | Beijing, Dallas, Houston, Shenzhen, Tokyo |
+| Top 1 YES · 60¢ | Austin, Amsterdam, Kuala Lumpur, London City, Los Angeles, Seoul–Incheon |
 | Best-edge NO · below 10% | Austin, Los Angeles, Shenzhen, Tokyo |
 
-Nine YES assignments were carried over from the documented live lineup. Austin, Amsterdam, and the four NO overlays were research choices informed by historical results. The all-29 screen includes both NO selection methods and multiple YES caps and NO thresholds. See [the reproduction guide](REPRODUCE.md#strategy-matrix) for all 13 settings.
+The original nine YES assignments came from the documented live lineup. Historical results informed the additions of Austin, Amsterdam, and the four NO overlays, as well as the later decision to switch Kuala Lumpur from Top 2 to Top 1. The two separate historical checks and the frozen December plan use Top 2 in Kuala Lumpur and a $1,000 starting wallet. The all-29 screen includes both NO selection methods and multiple caps and thresholds. See [the reproduction guide](REPRODUCE.md#strategy-matrix) for all 13 settings.
 
 ### Picked portfolio headline
 
-The full-history run at 30× YES and 120× NO earned **+$24,887.05** on **$194,532.25** of cumulative fee-inclusive spend (**12.79%**). The clean-settlement historical replay earned **+$11,804.38** on 800 verified days. Both are historical simulations. The return divides profit by turnover, which includes money reused across positions.
+The full-history run at 30× YES and 120× NO earned **+$27,212.25** on **$195,478.64** of cumulative fee-inclusive spend (**13.92%**). Kuala Lumpur contributed **+$2,361.03**. Fill totals and P&L matched the archived replay at the other ten stations. The original roster’s clean-settlement replay earned **+$11,804.38** on 800 verified days. Return on spend divides profit by turnover, which includes money reused across positions.
 
 ## How results are calculated
 
 - **Net P&L** is settlement proceeds less entry cost and fees. The all-29 and picked replays use the same modeled latency and dated fee assumptions.
-- **Return on spend** is net P&L divided by cumulative entry spend including fees. Drawdown is the peak-to-trough decline in simulated realized equity.
+- **Return on spend** is net P&L divided by cumulative entry spend including fees. Drawdown is the peak-to-trough decline in simulated realized equity. For a replay without a cash limit, the strategy drawdown percentage uses the peak cost of open positions as the starting reference equity.
 - **Profit factor and EV** in Strategies combine fills by station-day. EV is historical net P&L per traded station-day. The annualized Sharpe uses daily P&L, including verified dates with no fills.
-- **Date filters** slice the completed replay. They preserve the fills and wallet path from that replay. Strategy drawdown in a selected date range starts from its reference equity.
-- **Monte Carlo** resamples historical seven-day blocks. It retains cross-station outcomes within each day and does not replay the wallet’s decisions within each simulated path.
+- **Date filters** slice the completed replay and preserve its fills. Strategy drawdown in a selected date range starts from its reference equity.
+- **Peak open cost** is the highest fee-inclusive spend tied up in unsettled positions. **Peak cash needed for fills after reinvestment** offsets open cost by realized P&L. It counts filled orders and assumes proceeds become available at modeled settlement.
+- **Monte Carlo** resamples historical seven-day blocks. It retains cross-station outcomes within each day and reuses the historical fills.
 
 ## Evidence limits
 

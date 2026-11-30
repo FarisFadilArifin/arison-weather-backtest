@@ -23,7 +23,15 @@ DELAY = 15
 WIDTH = 12
 
 
-def strategies(scope, *, scaled_screen=False):
+class KualaLumpurTopOneScenario(Scenario):
+    def variants_for(self, station):
+        if station == "WMKK":
+            scenario = replace(self, assignment=("yes1-60",))
+            return Scenario.variants_for(scenario, station)
+        return super().variants_for(station)
+
+
+def strategies(scope, *, scaled_screen=False, kuala_lumpur_top_one=False, uncapped_picked=False):
     if scope == "all":
         if scaled_screen:
             return {
@@ -43,13 +51,15 @@ def strategies(scope, *, scaled_screen=False):
             for variant in VARIANTS
             for mode, size in (("base", 1), ("one", 5), ("split", 5))
         }
+    scenario_type = KualaLumpurTopOneScenario if kuala_lumpur_top_one else Scenario
+    starting_cash = None if uncapped_picked else D(1000)
     portfolio = {
-        mode: Scenario(size, size, cash=D(1000), one_shot=mode == "one", fee_policy="dated")
+        mode: scenario_type(size, size, cash=starting_cash, one_shot=mode == "one", fee_policy="dated")
         for mode, size in (("base", 1), ("one", 5), ("split", 5))
     }
     portfolio.update(
         {
-            f"large/{name}": replace(case, cash=D(1000), fee_policy="dated")
+            f"large/{name}": replace(scenario_type(**vars(case)), cash=starting_cash, fee_policy="dated")
             for name, case in parameter_scenarios().items()
         }
     )
@@ -132,7 +142,7 @@ def compact(state, packages, *, funding):
     return results
 
 
-def replay(scope, key, rows, archive, cutoff, checkpoint, signature, scaled_screen=False):
+def replay(scope, key, rows, archive, cutoff, checkpoint, signature, case_options):
     cache, recovery, digests = archive
     tape = BASE["CombinedTape"](cache, recovery, known_digests=digests)
     states = run_matrix(
@@ -141,7 +151,7 @@ def replay(scope, key, rows, archive, cutoff, checkpoint, signature, scaled_scre
         [],
         cutoff,
         delay=DELAY,
-        capacity_scenarios=strategies(scope, scaled_screen=scaled_screen),
+        capacity_scenarios=strategies(scope, **case_options),
         progress=lambda n: BASE["progress"](job=key, opened=n, total=len(rows)),
     )
     report = {
@@ -207,6 +217,14 @@ def main():
     parser.add_argument("--workers", type=int, default=7)
     parser.add_argument("--picked-only", action="store_true", help="Replay only the assigned 11-station portfolio")
     parser.add_argument("--scaled-screen", action="store_true", help="Replay only the 29-station screen at 30× YES and 120× NO")
+    parser.add_argument(
+        "--kuala-lumpur-top-one",
+        action="store_true",
+        help="Assign Top 1 YES at 60¢ to Kuala Lumpur in the picked portfolio",
+    )
+    parser.add_argument(
+        "--uncapped-picked", action="store_true", help="Replay the picked portfolio without a cash limit"
+    )
     options = parser.parse_args()
     if options.start > options.end:
         parser.error("Start must precede end")
@@ -238,6 +256,8 @@ def main():
     cutoff = datetime.combine(args.end + timedelta(days=3), time(), UTC)
     if options.picked_only and options.scaled_screen:
         parser.error("Choose one replay scope")
+    if (options.kuala_lumpur_top_one or options.uncapped_picked) and options.scaled_screen:
+        parser.error("Picked portfolio options require the picked replay scope")
     scopes = [] if options.scaled_screen else [("picked", sorted(ROSTER))]
     if not options.picked_only:
         scopes.append(("all", sorted(STATIONS)))
@@ -245,10 +265,20 @@ def main():
         futures = {}
         for scope, roster in scopes:
             args.station = roster
-            cases = strategies(scope, scaled_screen=options.scaled_screen)
+            revised = scope == "picked" and options.kuala_lumpur_top_one
+            uncapped = scope == "picked" and options.uncapped_picked
+            case_options = {
+                "scaled_screen": options.scaled_screen,
+                "kuala_lumpur_top_one": revised,
+                "uncapped_picked": uncapped,
+            }
+            cases = strategies(scope, **case_options)
+            # Use the same archive requirements as the original portfolio, so the
+            # comparison changes the orders but retains the original verified cohort.
+            coverage_cases = strategies(scope) if revised else cases
             variants = {
                 station: tuple(
-                    dict.fromkeys(v for case in cases.values() for v in case.variants_for(station))
+                    dict.fromkeys(v for case in coverage_cases.values() for v in case.variants_for(station))
                 )
                 for station in roster
             }
@@ -262,7 +292,9 @@ def main():
             groups = defaultdict(list)
             for pair in rows:
                 epoch = (pair[0].day - args.start).days // 14
-                groups[f"all-{epoch:02d}" if scope == "all" else scope].append(pair)
+                # Only the wallet-limited portfolio needs one chronological execution batch.
+                key = f"{scope}-{epoch:02d}" if scope == "all" or uncapped else scope
+                groups[key].append(pair)
             result["scopes"][scope] = {
                 "station_days": len(rows),
                 "stations": roster,
@@ -271,11 +303,17 @@ def main():
                 "jobs": sorted(groups),
                 "arm_count": len(cases),
             }
+            if scope == "picked":
+                result["scopes"][scope]["starting_cash"] = None if uncapped else int(cases["base"].cash)
+                result["scopes"][scope]["assignments"] = {
+                    station: [variant.name for variant in cases["base"].variants_for(station)]
+                    for station in roster
+                }
             BASE["progress"](
                 phase="Validated", scope=scope, station_days=len(rows), jobs=len(groups)
             )
             # A private checkpoint is reused only when inputs and the verified receipt set agree.
-            signature = f"{digest}:{tape.evidence()['sha256']}:{scope}:{options.scaled_screen}"
+            signature = f"{digest}:{tape.evidence()['sha256']}:{scope}:{tuple(case_options.values())}"
             archive = args.cache, options.recovery, tape.known_digests.copy()
             for key, subset in groups.items():
                 saved = target / f"{key}.json"
@@ -284,7 +322,7 @@ def main():
                 else:
                     result["jobs"][key] = "running"
                     future = pool.submit(
-                        replay, scope, key, subset, archive, cutoff, saved, signature, options.scaled_screen
+                        replay, scope, key, subset, archive, cutoff, saved, signature, case_options
                     )
                     futures[future] = key
             cli.write(manifest, result)

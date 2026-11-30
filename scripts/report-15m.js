@@ -145,6 +145,7 @@
       xaxis:{...xaxis,...(monthly?{tickvals:names.filter((_,i)=>i%2===0),ticktext:names.filter((_,i)=>i%2===0).map(dateName)}:{})},yaxis:{rangemode:'tozero'}});
   }
   let currentRows=[], eligible=new Set();
+  const pickedCashLimit=()=>scope==='picked'?(Object.hasOwn(view(),'starting_cash')?view().starting_cash:1000):null;
   function strategyRows() {
     return (getArm(armKey(by('execution').value))?.groups || []).filter(r=>eligible.has(dayKey(r[1],r[2])));
   }
@@ -348,7 +349,12 @@
   }
   function context() {
     const issued=data.issued;
-    const {strict,protocol}=data.selectionEvidence;
+    const {strict,protocol,kualaLumpurTopOne}=data.selectionEvidence;
+    if(kualaLumpurTopOne){
+      by('selection-revision').hidden=false;
+      by('selection-checks-title').textContent='Original roster checks through Nov 24';
+      by('selection-checks-note').textContent='Both checks use simulated fills, a $1,000 starting wallet and Top 2 YES in Kuala Lumpur. Some dates overlap.';
+    }
     const checks=[
       ['Rules known at entry',strict,'Included only markets with settlement rules we could verify before trading.'],
       ['ML model in production',issued,'Trades were simulated. These results helped us choose the trading rules.']
@@ -362,7 +368,8 @@
     link.href='data:application/json;base64,'+protocol.bytes;
     link.download=protocol.file;
     by('protocol-window').textContent='The '+dateLabel.formatRange(...protocol.dates.map(utcDate))+
-      ' test compares the picked 11 with the nine-station YES lineup. Both start with $1,000. Results pending.';
+      ' test compares the original picked 11 with the nine-station YES lineup. Both start with $1,000. Results pending.'+
+      (kualaLumpurTopOne?' Both use Top 2 YES in Kuala Lumpur.':'');
     by('protocol-recorded').textContent='Plan recorded '+dateLabel.format(utcDate(protocol.recorded.slice(0,10)))+' WIB.';
     by('protocol-fingerprint').textContent='SHA-256 '+protocol.sha256;
   }
@@ -379,6 +386,9 @@
     const detail=[['Trading fees',cash(t[2])],['Traded station-days',count(s.active)],['Order fills',count(t[3])],
       ['Profitable traded days',pct(ratio(s.positive,s.active))],['Shares filled after quote lock',pct(ratio(t[7],t[6]))],
       ['Profit factor',s.grossLoss?(s.grossGain/s.grossLoss).toFixed(2):s.grossGain?'∞':'—']];
+    if(full&&arm&&scope==='picked'&&pickedCashLimit()===null){
+      detail.push(['Peak open cost',cash(arm.peak_open)],['Peak cash needed for fills after reinvestment',cash(arm.peak_funding)]);
+    }
     by('metrics-full').innerHTML=s.n?detail.map(([k,v])=>k+' <strong>'+v+'</strong>').join(' · '):'';
   }
   function strategyMetrics(rows, startingCapital, verifiedDates){
@@ -418,9 +428,11 @@
       button.setAttribute('aria-pressed',String(group===button.dataset.group));
     }
     const variantsInFamily=key=>key.startsWith(group==='no'?'no-':group==='top1'?'yes1-':'yes2-');
+    const cashLimit=pickedCashLimit();
+    const referenceCapital=arm=>cashLimit??arm?.peak_open??0;
     const armTotals=(key,label)=>{
       const arm=getArm(key), rows=filtered(arm,eligible).filter(r=>inDateRange(r[1]));
-      return rows.length?[[label,strategyMetrics(rows,picked?1000:arm.peak_open)]]:[];
+      return rows.length?[[label,strategyMetrics(rows,referenceCapital(arm))]]:[];
     };
     let choices, note;
     if(group==='chosen'){
@@ -430,7 +442,8 @@
         if(!byStrategy.has(row[0]))byStrategy.set(row[0],[]);
         byStrategy.get(row[0]).push(row.slice(1));
       }
-      choices=[...byStrategy].map(([key,rows])=>[variants[key],strategyMetrics(rows,1000,dates)]);
+      const capital=referenceCapital(getArm(armKey(mode)));
+      choices=[...byStrategy].map(([key,rows])=>[variants[key],strategyMetrics(rows,capital,dates)]);
       note='Contributions within the picked portfolio';
     } else if(group==='size'){
       const keys=picked?['base','one','split','large/reference']:['base','one','split','scaled'];
@@ -455,7 +468,7 @@
       choices.map(([label,{totals:t,profitFactor,drawdown,ev,sharpe}])=>[
         label,pct(ratio(t[0],t[1])),net(t[0]),cash(t[1]),decimal(profitFactor),pct(drawdown),signed(ev),decimal(sharpe)
       ]));
-    by('drawdown-basis').textContent=picked?'$1,000 reference equity per row. Picked rules show contributions from the shared wallet.':
+    by('drawdown-basis').textContent=cashLimit!==null?'$1,000 reference equity per row. Picked rules show contributions from the shared wallet.':
       'Reference equity starts at the full replay’s peak cost of open positions for each setting.';
     if(!choices.length){emptyPlot('strategy-chart');return;}
     const labels=choices.map(([label])=>label.replace('Lowest-probability','Lowest-prob.').replace('below ','<'));
@@ -519,7 +532,9 @@
       (update==='failed'?'unavailable.':'in progress.') : data.status!=='complete'?'The figures reflect finished replay batches.':'';
     by('status').textContent=status;
     by('status').hidden=!status;
-    by('selected-setting').textContent=picked?modes[mode]:variants[by('strategy').value]+' · '+modes[mode];
+    const cashLimit=pickedCashLimit();
+    by('selected-setting').textContent=picked?modes[mode]+(cashLimit===null?' · No cash limit':''):
+      variants[by('strategy').value]+' · '+modes[mode];
     by('selection-link').hidden=!picked;
     by('selection-evidence').hidden=!picked;
     by('period-heading').textContent=by('period').value==='week'?'Weekly P&L':'Monthly P&L';
@@ -528,9 +543,10 @@
     by('scope-note').textContent=(dates.length?dateLabel.formatRange(utcDate(dates[0]),utcDate(dates.at(-1)))+' · ':'')+
       '15-minute delay · 08:15–09:12 station-local time';
     metrics(s,arm);
-    by('evidence-note').textContent=[count(s.n)+' verified station-days',picked?'$1,000 shared wallet':'Independent funding per setting',
+    const funding=picked?(cashLimit===null?'No cash limit':cash(cashLimit)+' shared wallet'):'Independent funding per setting';
+    by('evidence-note').textContent=[count(s.n)+' verified station-days',funding,
       count(retrospective)+' matched after settlement'].join(' · ');
-    by('filter-note').textContent=by('pre-entry').checked?'The results show contributions from the original replay. The wallet still follows the full replay.':
+    by('filter-note').textContent=by('pre-entry').checked?'Shows contributions from qualifying days in the full replay.':
       'Earlier markets can qualify when NOAA matches the observed settlement temperature or official winning range.';
     showCoverage(v.coverage||[],processed,new Set(currentRows.filter(r=>r[5]>0).map(r=>dayKey(r[0],r[1]))));
     timeCharts(s); contributions(); compareStrategies(); liquidity(); accuracyPlots();

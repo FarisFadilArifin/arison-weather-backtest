@@ -68,21 +68,21 @@ Use `--start 2026-11-01 --match-baseline out/capacity-audit-november.json --outp
 
 ## Build the 15-minute report
 
-The release draws from three private checkpoint directories, `out/15m-replay`, `out/15m-picked-full-history`, and `out/15m-all-scaled`. The original `15m-replay` checkpoint supplies the 1× and 5× all-29 screen and the pre-entry-only picked replay. The other two supply the expanded picked portfolio and the 30× YES / 120× NO all-29 screen. The builder also reads `out/capacity-parameters-corrected-november-exact.json` for the November 1–24 model-in-production sample. Reuse the original saved checkpoints for the exact release comparison.
+The current report draws from three private checkpoint directories, `out/15m-replay`, `out/15m-picked-kuala-lumpur-top1-uncapped`, and `out/15m-all-scaled`. The `15m-replay` checkpoint supplies the 1× and 5× all-29 screen and the original pre-entry-only picked replay. The other two supply the revised picked portfolio and the 30× YES / 120× NO all-29 screen. The builder also reads `out/capacity-parameters-corrected-november-exact.json` for the original roster’s November 1–24 model-in-production sample. For the archived release, use `out/15m-picked-full-history` as the picked checkpoint instead.
 
 When refreshing the replay, pass `--data-root`, `--recovery`, and `--original-rules` to point to your private archives. The runner expects the two reviewed recovery maps `wu-history-recovery-rule-map.json` and `noaa-official-bracket-rule-map.json` under `out/`. New default runs include eligible days with reviewed settlement mappings in both scopes. Write new runs to their own output directories to preserve the release checkpoints.
 
 Example commands for the two expanded runs on Windows:
 
 ```powershell
-uv run --locked python scripts/run-15m-report.py --picked-only --output out/15m-picked-new --workers 1
+uv run --locked python scripts/run-15m-report.py --picked-only --kuala-lumpur-top-one --uncapped-picked --output out/15m-picked-kuala-lumpur-top1-uncapped --workers 4
 uv run --locked python scripts/run-15m-report.py --scaled-screen --output out/15m-scaled-new
 ```
 
-To build the release report from saved checkpoints, supply an offline [Plotly.js 3.3.0 bundle](https://cdn.plot.ly/plotly-3.3.0.min.js). Chrome prints the separate PDF brief. Pass `-Chrome` if its executable is installed elsewhere.
+The Kuala Lumpur replay keeps the original archive coverage requirements, so the same station-days qualify for both picked configurations. With no cash limit, two-week batches can execute independently. The builder combines settlement and capital events across all batches before calculating drawdown and funding. To build the report, supply an offline [Plotly.js 3.3.0 bundle](https://cdn.plot.ly/plotly-3.3.0.min.js). Chrome prints the separate PDF brief. Pass `-Chrome` if its executable is installed elsewhere.
 
 ```powershell
-./scripts/render-15m-report.ps1 -PickedReplay out/15m-picked-full-history -ScaledReplay out/15m-all-scaled -Plotly .private/plotly-3.3.0.min.js
+./scripts/render-15m-report.ps1 -PickedReplay out/15m-picked-kuala-lumpur-top1-uncapped -ScaledReplay out/15m-all-scaled -Plotly .private/plotly-3.3.0.min.js
 ```
 
 The renderer writes the interactive HTML and a one-page findings PDF under `out/collaborator/`. `-Follow` updates both files when checkpoints complete. The standalone HTML can also be built with `uv run --locked python scripts/build-15m-summary.py --help` and the same checkpoint and Plotly paths.
