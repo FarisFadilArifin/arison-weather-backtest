@@ -525,7 +525,8 @@
     by('period-heading').textContent=by('period').value==='week'?'Weekly P&L':'Monthly P&L';
     const dates=s.chronological;
     const retrospective=coverage.filter(row=>row[4]&&processed.has(dayKey(row[0],row[1]))).length;
-    by('scope-note').textContent=(dates.length?dateLabel.formatRange(utcDate(dates[0]),utcDate(dates.at(-1)))+' · ':'')+'15-minute entry';
+    by('scope-note').textContent=(dates.length?dateLabel.formatRange(utcDate(dates[0]),utcDate(dates.at(-1)))+' · ':'')+
+      '15-minute delay · 08:15–09:12 station-local time';
     metrics(s,arm);
     by('evidence-note').textContent=[count(s.n)+' verified station-days',picked?'$1,000 shared wallet':'Independent funding per setting',
       count(retrospective)+' matched after settlement'].join(' · ');
