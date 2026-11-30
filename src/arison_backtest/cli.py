@@ -23,8 +23,22 @@ import duckdb
 import httpx
 
 from .inputs import forecasts, gamma_market, probabilities, read, sha, skill_input, slug
-from .model import AGE, DELAYS, END, ONE, START, STATIONS, VARIANTS, ZERO, D, days, instant, local
+from .model import (
+    AGE,
+    DELAYS,
+    END,
+    ONE,
+    START,
+    STATIONS,
+    VARIANTS,
+    ZERO,
+    D,
+    days,
+    instant,
+    local,
+)
 from .replay import arm_key, breakdown, maker_lookup, prepare, run, run_matrix, summarize
+from .slicing import MAX_SIZE_MULTIPLE, slice_summary
 from .telonex import (
     CHANNELS,
     Tape,
@@ -324,9 +338,11 @@ def check_entry_depth(tape, eligible, windows):
     return statuses, present, usable
 
 
-def load_study(args, tape, *, assess_depth=True):
+def load_study(args, tape, *, assess_depth=True, only_days=None, variants_by_station=None):
     inputs, rejected, actuals = forecasts(args.forecast)
     requested_days = scope(args)
+    if only_days is not None:
+        requested_days = [day for day in requested_days if day in only_days]
     gamma = load_events(args.gamma, args.market_cache, {slug(*day) for day in requested_days})
     templates = read(args.templates)
     old_rules = combine(args.legacy)
@@ -388,7 +404,9 @@ def load_study(args, tape, *, assess_depth=True):
             and all(b.yes.payout in (ZERO, ONE) for b in market.brackets.values())
         ):
             score(skill, forecast, winner[0], "official_payout")
-        eligible = assets_for(forecast, market, variants)
+        eligible = assets_for(
+            forecast, market, variants if variants_by_station is None else variants_by_station[station]
+        )
         if not eligible:
             record["entry_depth"] = "no_eligible_tokens"
             continue
@@ -614,7 +632,7 @@ def check_ledger(state, cutoff):
 
 def results_for(state, packages, cutoff):
     check_ledger(state, cutoff)
-    return {
+    result = {
         **summarize(state.fills),
         "breakdown": breakdown(state.fills),
         "realized_pnl": state.realized,
@@ -630,6 +648,9 @@ def results_for(state, packages, cutoff):
             )
         ),
     }
+    if packages and packages[0].slices is not None:
+        result["sliced_entry"] = slice_summary(packages, state.fills)
+    return result
 
 
 def exit_requests_for(exit_jobs, entries, cutoff, depth_channel, multiple):
@@ -642,42 +663,59 @@ def exit_requests_for(exit_jobs, entries, cutoff, depth_channel, multiple):
             exit_jobs[token.asset, day, depth_channel].append(partition_window(at - AGE, stop, day))
 
 
-def record_matrix(rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, choose_sale):
-    for variant in variants:
-        for scale, exits in schedules:
-            for multiple in exits:
-                state, packages, entries = matrix[arm_key(variant, scale, multiple)]
-                name = f"{variant.name}/{delay}m/{scale}x/{multiple or 'settle'}/portfolio"
-                if scale == 5:
-                    exit_requests_for(exit_jobs, entries, cutoff, tape.depth_channel, multiple or 3)
-                yield name, state, packages
-                if scale == 5 and multiple == 0 and choose_sale is not None:
-                    for target in (3, 5):
-                        fixed, _, _ = run(
-                            rows,
-                            tape,
-                            variant,
-                            scale,
-                            target,
-                            cutoff,
-                            delay=delay,
-                            starting_cash=None,
-                            fixed_entries=entries,
-                            choose_sale=choose_sale,
-                        )
-                        yield (
-                            f"{variant.name}/{delay}m/{scale}x/{target}/matched-entries",
-                            fixed,
-                            [],
-                        )
+def record_matrix(rows, matrix, arms, tape, delay, cutoff, exit_jobs, choose_sale):
+    for variant, scale, multiple in arms:
+        state, packages, entries = matrix[arm_key(variant, scale, multiple)]
+        name = f"{variant.name}/{delay}m/{scale}x/{multiple or 'settle'}/portfolio"
+        yield name, state, packages
+        if scale != 5 or variant.sliced:
+            continue
+        exit_requests_for(exit_jobs, entries, cutoff, tape.depth_channel, multiple or 3)
+        if multiple == 0 and choose_sale is not None:
+            for target in (3, 5):
+                fixed, _, _ = run(
+                    rows,
+                    tape,
+                    variant,
+                    scale,
+                    target,
+                    cutoff,
+                    delay=delay,
+                    starting_cash=None,
+                    fixed_entries=entries,
+                    choose_sale=choose_sale,
+                )
+                yield (
+                    f"{variant.name}/{delay}m/{scale}x/{target}/matched-entries",
+                    fixed,
+                    [],
+                )
 
 
-def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, include_ledger):
+def replay_delay(
+    rows, shared_days, tape, variants, delay, cutoff, entry_only, include_ledger, sliced_entry=False
+):
     result = {}
     exit_jobs = defaultdict(list)
     ledger = {}
-    schedules = ((1, (0,)), (5, (0,) if entry_only else (0, 3, 5)))
-    arms = [(v, scale, target) for v in variants for scale, exits in schedules for target in exits]
+    if sliced_entry:
+        arms = [
+            arm
+            for variant in variants
+            for arm in (
+                (variant, 1, 0),
+                (
+                    replace(variant, name=f"{variant.name}-sliced", sliced=True),
+                    MAX_SIZE_MULTIPLE,
+                    0,
+                ),
+            )
+        ]
+    else:
+        schedules = ((1, (0,)), (5, (0,) if entry_only else (0, 3, 5)))
+        arms = [
+            (v, scale, target) for v in variants for scale, exits in schedules for target in exits
+        ]
 
     def progress(opened):
         print(
@@ -693,7 +731,7 @@ def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, i
     else:
         matrix, common = run_matrix(rows, tape, arms, cutoff, shared=shared_days, **replay_options)
     for name, state, packages in record_matrix(
-        rows, matrix, variants, schedules, tape, delay, cutoff, exit_jobs, choose_sale
+        rows, matrix, arms, tape, delay, cutoff, exit_jobs, choose_sale
     ):
         result[name] = {"all_available": results_for(state, packages, cutoff)}
         if include_ledger:
@@ -705,7 +743,7 @@ def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, i
                 ledger[name]["shared_partitions"] = ledger[name]["all_available"]
     else:
         for name, state, packages in record_matrix(
-            rows, common, variants, schedules, tape, delay, cutoff, exit_jobs, choose_sale
+            rows, common, arms, tape, delay, cutoff, exit_jobs, choose_sale
         ):
             result[name]["shared_partitions"] = results_for(state, packages, cutoff)
             if include_ledger:
@@ -714,19 +752,40 @@ def replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, i
 
 
 def replay_process(
-    rows, shared_days, cache, depth, known_digests, variants, delay, cutoff, entry_only, ledger
+    rows,
+    shared_days,
+    cache,
+    depth,
+    known_digests,
+    variants,
+    delay,
+    cutoff,
+    entry_only,
+    ledger,
+    sliced_entry,
 ):
     tape = Tape(cache, depth, known_digests=known_digests)
-    replay = replay_delay(rows, shared_days, tape, variants, delay, cutoff, entry_only, ledger)
+    replay = replay_delay(
+        rows, shared_days, tape, variants, delay, cutoff, entry_only, ledger, sliced_entry
+    )
     return *replay, tape.evidence()
 
 
 def completed_windows(args, rows, shared_days, tape, variants, cutoff):
     workers = min(getattr(args, "replay_workers", 1), len(args.delay))
+    sliced_entry = getattr(args, "sliced_entry", False)
     if workers == 1:
         for delay in args.delay:
             replay = replay_delay(
-                rows, shared_days, tape, variants, delay, cutoff, args.entry_only, bool(args.ledger)
+                rows,
+                shared_days,
+                tape,
+                variants,
+                delay,
+                cutoff,
+                args.entry_only,
+                bool(args.ledger),
+                sliced_entry,
             )
             yield delay, (*replay, None)
         return
@@ -744,6 +803,7 @@ def completed_windows(args, rows, shared_days, tape, variants, cutoff):
                 cutoff,
                 args.entry_only,
                 bool(args.ledger),
+                sliced_entry,
             ): delay
             for delay in args.delay
         }
@@ -895,6 +955,11 @@ def parser():
     cli.add_argument("--quotes", action="store_true")
     cli.add_argument("--delay", type=int, choices=DELAYS, action="append")
     cli.add_argument("--entry-only", action="store_true")
+    cli.add_argument(
+        "--sliced-entry",
+        action="store_true",
+        help="Compare baseline 1× and sliced up to 5× for each selected strategy",
+    )
     cli.add_argument("--variant", choices=[v.name for v in VARIANTS], action="append")
     cli.add_argument("--venue-address", type=ipaddress.IPv4Address)
     return cli
@@ -905,6 +970,12 @@ def main():
     args = cli.parse_args()
     args.station = list(dict.fromkeys(args.station or STATIONS))
     args.delay = sorted(set(args.delay or DELAYS))
+    if args.sliced_entry:
+        if args.action != "study" or not args.entry_only:
+            cli.error("--sliced-entry requires an entry-only study")
+        if args.depth != "book_snapshot_full":
+            cli.error("--sliced-entry requires full-depth order books")
+        args.variant = args.variant or ["yes2-80"]
     if args.start > args.end or args.limit < 1 or args.min_free_gib < ZERO:
         cli.error("Invalid study date range, batch limit or disk floor")
     if args.action == "discover" and not args.market_cache:

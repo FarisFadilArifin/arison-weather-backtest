@@ -59,6 +59,7 @@ class Variant:
     kind: str
     cap: D | None = None
     threshold: D | None = None
+    sliced: bool = False
 
 
 VARIANTS = (

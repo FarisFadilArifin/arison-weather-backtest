@@ -18,7 +18,7 @@ import httpx
 from filelock import FileLock, Timeout
 
 from .inputs import sha
-from .model import ONE, ZERO, Book, D, number
+from .model import AGE, ONE, ZERO, Book, D, number
 
 API = "https://api.telonex.io/v1"
 CHANNELS = ("book_snapshot_full", "book_snapshot_25", "book_snapshot_5", "quotes")
@@ -591,20 +591,35 @@ class Tape:
         )
 
     def events(
-        self, assets, start, stop, depth_only=False, *, include_asks=True, maker_target=None
+        self,
+        assets,
+        start,
+        stop,
+        depth_only=False,
+        *,
+        include_asks=True,
+        maker_target=None,
+        venue_clock=False,
     ):
-        paths = self.files(assets, start, stop, depth_only)
+        paths = self.files(assets, start, stop + AGE if venue_clock else stop, depth_only)
         if not paths:
             return
         # Keep nested ladders in a compact scalar across the DuckDB/Python boundary.
         # Most updates accumulate in the book without a fill or order decision.
         params = [[str(p) for p in paths], micros(start), micros(stop)]
+        clock = "timestamp_us" if venue_clock else "local_timestamp_us"
+        sort = (
+            "timestamp_us, local_timestamp_us, asset_id"
+            if venue_clock
+            else "local_timestamp_us, timestamp_us, asset_id"
+        )
         source = (
             "FROM read_parquet(?, union_by_name=true, filename=true) "
-            "WHERE local_timestamp_us >= ? AND local_timestamp_us < ? "
+            f"WHERE {clock} >= ? AND {clock} < ? "
             "AND timestamp_us <= local_timestamp_us "
-            "AND local_timestamp_us - timestamp_us <= 2000000 "
         )
+        if not venue_clock:
+            source += "AND local_timestamp_us - timestamp_us <= 2000000 "
         with duckdb.connect(config={"threads": 1}) as con:
             con.execute("PRAGMA disable_progress_bar")
             if self.depth_channel == "book_snapshot_full" and all(
@@ -621,7 +636,7 @@ class Tape:
                         "SELECT asset_id, local_timestamp_us, timestamp_us, "
                         f"{bid_projection}, {ask_projection} "
                         + source
-                        + "ORDER BY local_timestamp_us, timestamp_us, asset_id, filename",
+                        + f"ORDER BY {sort}, filename",
                         bindings,
                     )
                 except duckdb.BinderException:
@@ -631,7 +646,7 @@ class Tape:
                         for asset, received, venue, bids, asks in batch:
                             yield Book(
                                 asset,
-                                stamp(received),
+                                stamp(venue if venue_clock else received),
                                 stamp(venue),
                                 archived_bids(bids),
                                 ArchivedLevels(asks, bid=False) if asks is not None else None,
@@ -641,7 +656,7 @@ class Tape:
             cursor = con.execute(
                 "SELECT *, contains(replace(filename, chr(92), '/'), '/quotes/') AS is_quote "
                 + source
-                + "ORDER BY local_timestamp_us, timestamp_us, asset_id, is_quote, filename",
+                + f"ORDER BY {sort}, is_quote, filename",
                 params,
             )
             keys = [col[0] for col in cursor.description]
@@ -655,7 +670,7 @@ class Tape:
                         row.pop("bids", None)
                     yield Book(
                         str(row["asset_id"]),
-                        stamp(row["local_timestamp_us"]),
+                        stamp(row[clock]),
                         stamp(row["timestamp_us"]),
                         side(row, "bid", depth=depth),
                         side(row, "ask", depth=depth) if include_asks else None,

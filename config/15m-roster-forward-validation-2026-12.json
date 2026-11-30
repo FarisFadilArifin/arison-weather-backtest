@@ -1,0 +1,109 @@
+{
+  "recorded_at": "2026-12-01T00:34:27+07:00",
+  "recorded_timezone": "Asia/Jakarta",
+  "market_dates_inclusive": [
+    "2026-12-02",
+    "2026-12-31"
+  ],
+  "status": "Fixed before the evaluation market dates. Results pending.",
+  "portfolio": {
+    "name": "Picked 11",
+    "station_rules": {
+      "EGLC": [
+        "yes1-60"
+      ],
+      "EHAM": [
+        "yes1-60"
+      ],
+      "KAUS": [
+        "yes1-60",
+        "no-edge-10"
+      ],
+      "KDAL": [
+        "yes2-80"
+      ],
+      "KHOU": [
+        "yes2-80"
+      ],
+      "KLAX": [
+        "yes1-60",
+        "no-edge-10"
+      ],
+      "RJTT": [
+        "yes2-80",
+        "no-edge-10"
+      ],
+      "RKSI": [
+        "yes1-60"
+      ],
+      "WMKK": [
+        "yes2-80"
+      ],
+      "ZBAA": [
+        "yes2-80"
+      ],
+      "ZGSZ": [
+        "yes2-80",
+        "no-edge-10"
+      ]
+    },
+    "yes_share_multiplier": 30,
+    "no_share_multiplier": 120
+  },
+  "comparison": {
+    "name": "Documented nine-station YES roster",
+    "station_rules": {
+      "EGLC": [
+        "yes1-60"
+      ],
+      "KDAL": [
+        "yes2-80"
+      ],
+      "KHOU": [
+        "yes2-80"
+      ],
+      "KLAX": [
+        "yes1-60"
+      ],
+      "RJTT": [
+        "yes2-80"
+      ],
+      "RKSI": [
+        "yes1-60"
+      ],
+      "WMKK": [
+        "yes2-80"
+      ],
+      "ZBAA": [
+        "yes2-80"
+      ],
+      "ZGSZ": [
+        "yes2-80"
+      ]
+    },
+    "yes_share_multiplier": 30
+  },
+  "method": {
+    "starting_wallet_usd_per_portfolio": 1000,
+    "entry_window_station_local": [
+      "08:15",
+      "09:12"
+    ],
+    "order_latency_seconds": 2,
+    "execution": "Use the recorded receipt-time book to decide and the exchange-time book at arrival to fill. Keep the adaptive order sizing, choice rules and historical replay fee handling.",
+    "exit": "Official settlement",
+    "inputs": "Use only original forecast publications and settlement rules verifiable before entry. Record forecast version changes. Require verified entry books and official settlement. Report missing inputs by station and date.",
+    "comparison_sample": "Use the same market dates. Match eligible station-days and evidence for shared stations across both portfolios. Report Austin and Amsterdam coverage separately.",
+    "result": "Publish fee-inclusive net P&L, spend, return on spend, drawdown and coverage for both runs. Keep the full date window and report the results regardless of sign."
+  },
+  "implementation_sha256": {
+    "__init__.py": "ca6403bd9edea8fe020e23e070017036a8629681b5c79c610a4cdae4d80d68c5",
+    "capacity.py": "7ade4560c658bfce66ebfe7d34401580cf5bd68b5a641ee12d5e7043c909c922",
+    "cli.py": "8e1d055c60086b540abc655ce70e25840c6ca231f5708b9bfe71c4c57df1b6e6",
+    "inputs.py": "ce1e091cc9b372d1d19748b5dfd733fef2d469281b51fe0fed1d06553ee57bab",
+    "model.py": "c09181407bd9c273737400b96dae8be5d23e90868a48d86d72816b2d6cd66d3d",
+    "replay.py": "b37c067e5cc2c8fdb2ebf4bffb5fa55725c8ae183c844bbeda2b56218f956eaa",
+    "slicing.py": "1eed71accda4a28f2d8de0527e8527f438e4e67e168bc85d32389780ec3e47e6",
+    "telonex.py": "8933992ea66068df86c8f94960740879efa62c50ee55474b9c4d7bde968c513c"
+  }
+}

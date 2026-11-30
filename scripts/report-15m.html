@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arison Weather · Portfolio backtest</title>
+<style>
+:root{color-scheme:light;--page:#f6f8f7;--paper:#fff;--ink:#162c2a;--muted:#516661;--line:#d8e3de;--positive:#126653;--negative:#9d374a;--wash:#edf5f1;--warn:#f7efdb;--radius:12px;--small:.86rem;--display:clamp(2.8rem,8vw,5.1rem)}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.48 "Segoe UI",system-ui,sans-serif}
+main{width:min(100%,1216px);margin:auto;padding:28px clamp(16px,4vw,36px) 52px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(1.9rem,4vw,2.8rem);font-weight:550;line-height:1.1;letter-spacing:-.045em}h2{font-size:clamp(1.24rem,3vw,1.65rem);font-weight:550;line-height:1.16;letter-spacing:-.023em}h3{font-size:1.1rem;font-weight:550}
+a{color:var(--positive);text-underline-offset:4px}p{max-width:75ch}.subtle{font-size:var(--small);color:var(--muted);margin-top:6px}
+.page-top,.section-head{display:flex;align-items:center;justify-content:space-between;gap:10px 20px;flex-wrap:wrap}
+.page-top{margin-bottom:17px}.page-top p{margin-top:7px}
+nav{display:flex;gap:6px 15px;border-bottom:1px solid var(--line);margin-bottom:20px;overflow-x:auto}
+nav button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);padding:8px 9px;white-space:nowrap}
+nav button[aria-selected=true]{color:var(--positive);border-bottom-color:var(--positive);font-weight:600}
+.panel{min-width:0}.surface{padding:clamp(13px,2vw,22px);background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);min-width:0}
+.panel>.surface+.surface{margin-top:16px}.section{margin-top:16px;scroll-margin-top:14px}
+.hero-caption{font-size:.9rem;color:var(--muted)}.hero-value{display:block;margin:1px 0 9px;font-size:var(--display);font-weight:550;line-height:1.02;letter-spacing:-.067em;font-variant-numeric:tabular-nums}
+.kpis{display:flex;flex-wrap:wrap;gap:8px 25px;margin-top:13px}.kpi{color:var(--muted);font-size:var(--small)}.kpi strong{display:block;color:var(--ink);font-size:1.08rem;font-weight:550;font-variant-numeric:tabular-nums}
+.hero-meta{display:flex;justify-content:space-between;gap:5px 14px;flex-wrap:wrap;align-items:center;margin-top:12px;padding-top:9px;border-top:1px solid var(--line);color:var(--muted);font-size:var(--small)}
+.controls{display:flex;gap:10px 14px;flex-wrap:wrap;align-items:end;margin-top:11px}.controls label{min-width:0}label{display:grid;gap:3px;color:var(--muted);font-size:var(--small)}
+label.check{display:flex;align-items:center;min-height:44px}input[type=checkbox]{width:17px;height:17px;accent-color:var(--positive);margin:0 7px 0 0}
+select,button{font:inherit;color:var(--ink);padding:7px 10px;min-height:44px;border:1px solid var(--line);background:var(--paper);border-radius:7px;max-width:100%}select{min-width:0;width:100%}button{cursor:pointer}
+.scope{display:flex;gap:3px;background:var(--wash);border-radius:8px;padding:3px}.scope button{background:transparent;border-color:transparent;white-space:nowrap;font-size:.92rem}.scope button[aria-pressed=true]{background:var(--paper);border-color:var(--line);color:var(--positive)}
+.chart{width:100%;overflow:hidden}.plots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.plots>*{min-width:0}
+.chart-pair{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(0,1fr);gap:14px;margin-top:14px}.chart-pair>*{min-width:0}.chart-pair h2{font-size:1.21rem}
+.chart-heading{margin-bottom:5px}.measure{min-width:125px}.inline-link{display:inline-block;font-size:var(--small);margin-top:5px}
+.status{margin:0 0 13px;padding:9px 13px;background:var(--warn);border-radius:7px;font-size:var(--small)}
+.scroll{overflow-x:auto;margin-top:9px;max-width:100%}table{min-width:100%;border-collapse:collapse;font-size:var(--small);font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap}thead th{background:var(--wash);color:var(--muted);font-weight:500}th:first-child,td:first-child{text-align:left}tbody th{font-weight:500}
+#matrix th:first-child{white-space:normal;min-width:14ch}#metric-methods{margin-top:5px}#metric-methods .subtle+.subtle{margin-top:4px}
+.pos{color:var(--positive)}.neg{color:var(--negative)}.space{margin-top:16px}.empty{color:var(--muted);margin:9px 0}.metric-strip{margin:10px 0;color:var(--muted);font-size:var(--small)}.metric-strip strong{color:var(--ink)}
+.expand{background:transparent;padding:4px 8px;min-height:44px;font-size:var(--small);color:var(--positive)}
+.evidence-lead{margin-top:9px}.evidence-checks{margin-top:21px}
+.evidence-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:10px 0 0}
+.evidence-item{border:1px solid var(--line);border-radius:8px;padding:13px;min-width:0}
+.evidence-item h4{margin:0;font-size:.96rem;font-weight:600}.evidence-result{display:flex;align-items:baseline;gap:5px 11px;flex-wrap:wrap;margin-top:8px}
+.evidence-result strong{font-size:1.18rem;font-variant-numeric:tabular-nums}.fingerprint{display:block;overflow-wrap:anywhere;color:var(--muted);font-size:.78rem;margin-top:5px}
+.protocol-actions{display:flex;align-items:baseline;gap:0 12px;flex-wrap:wrap}
+.legend-key{display:inline-flex;align-items:center;gap:6px}.legend-key:before{content:'';width:11px;height:11px;border-radius:2px;background:var(--line)}
+.heatmap-setup{font-size:.93rem;font-weight:600;margin-top:9px}.heatmap-controls{margin-top:10px}.heatmap-controls label{max-width:100%}
+[hidden]{display:none!important}
+@media(max-width:760px){.chart-pair,.plots,.evidence-grid{grid-template-columns:1fr}.scope button{font-size:.88rem}.controls label{max-width:100%}.section{margin-top:13px}nav{gap:3px}nav button{padding-inline:9px}}
+</style>
+</head>
+<body><main>
+<header class="page-top">
+  <div><h1 id="title">Picked 11 portfolio</h1><p id="scope-note" class="subtle" aria-live="polite"></p></div>
+  <div class="scope" role="group" aria-label="Station scope">
+    <button id="scope-picked" aria-pressed="true">Picked 11</button><button id="scope-all" aria-pressed="false">All 29</button>
+  </div>
+</header>
+<nav role="tablist" aria-label="Report views">
+  <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Overview</button>
+  <button role="tab" id="tab-stations" aria-controls="panel-stations" aria-selected="false" tabindex="-1">Stations</button>
+  <button role="tab" id="tab-strategies" aria-controls="panel-strategies" aria-selected="false" tabindex="-1">Strategies</button>
+  <button role="tab" id="tab-risk" aria-controls="panel-risk" aria-selected="false" tabindex="-1">Risk</button>
+</nav>
+<p id="status" class="status" role="status">Loading results…</p>
+<div class="panel" role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0">
+  <section class="surface" aria-label="Backtest results">
+    <div id="metrics"></div>
+    <div class="hero-meta"><span id="selected-setting"></span><a href="#tab-strategies" data-tab="strategies">Change setup</a></div>
+  </section>
+  <div class="chart-pair">
+    <section class="surface" id="monthly">
+      <div class="section-head chart-heading"><h2 id="period-heading">Monthly P&amp;L</h2>
+        <label><span class="subtle">Period</span><select id="period" aria-label="Chart period"><option value="month">Month</option><option value="week">Week</option></select></label></div>
+      <div id="period-pnl" class="chart" aria-label="Net P and L by period"></div>
+    </section>
+    <section class="surface">
+      <h2>Days traded</h2><p class="subtle">Station-days with at least one fill</p>
+      <div id="activity-chart" class="chart" aria-label="Traded and verified station-days by period"></div>
+      <a href="#coverage-details" class="inline-link" data-tab="stations">Coverage and assumptions</a>
+    </section>
+  </div>
+</div>
+<div class="panel" role="tabpanel" id="panel-stations" aria-labelledby="tab-stations" tabindex="0" hidden>
+  <section class="surface" id="stations">
+    <h2>Station performance</h2>
+    <p id="heatmap-setup" class="heatmap-setup" aria-live="polite"></p>
+    <p id="heatmap-rule-note" class="subtle">Each station shows its assigned YES rule plus any Best-edge NO trades.</p>
+    <div class="controls heatmap-controls">
+      <label id="heat-strategy-wrap" hidden>Strategy<select id="heat-strategy"></select></label>
+      <label><span id="heat-execution-label">Portfolio setup</span><select id="heat-execution"></select></label>
+      <label class="measure">Heatmap metric<select id="heat-measure"><option value="pnl">Net P&amp;L</option><option value="roi">Return on spend</option><option value="fills">Order fills</option><option value="coverage">Verified days</option></select></label>
+    </div>
+    <p id="heatmap-legend" class="subtle legend-key">No verified data</p>
+    <div id="heatmap" class="chart" role="img" aria-label="Station performance heatmap"></div>
+    <div class="controls"><label>Station metrics<select id="station"></select></label></div>
+    <div id="station-table"></div>
+  </section>
+  <section class="surface" id="accuracy">
+    <h2>All-29 accuracy vs. P&amp;L</h2><p id="accuracy-note" class="subtle"></p>
+    <div class="plots"><div id="accuracy-one" class="chart" aria-label="Top 1 accuracy versus station P and L"></div><div id="accuracy-two" class="chart" aria-label="Top 2 accuracy versus station P and L"></div></div>
+  </section>
+  <section class="surface" id="coverage-details">
+    <h2>Data coverage</h2>
+    <div id="coverage-chart" class="chart" aria-label="Monthly station-day coverage by reason"></div>
+    <p id="evidence-note" class="subtle"></p>
+    <label class="check"><input type="checkbox" id="pre-entry">Exclude days matched after settlement</label>
+    <p id="filter-note" class="subtle"></p>
+    <button type="button" class="expand" aria-expanded="false" aria-controls="coverage">Coverage table</button><div id="coverage" hidden></div>
+  </section>
+</div>
+<div class="panel" role="tabpanel" id="panel-strategies" aria-labelledby="tab-strategies" tabindex="0" hidden>
+  <section class="surface" id="comparison">
+    <div class="section-head"><h2>Strategies</h2>
+      <div class="controls">
+        <label id="strategy-wrap" hidden>Chart strategy<select id="strategy"></select></label>
+        <label><span id="execution-label">Portfolio setup</span><select id="execution"></select></label>
+        <label>Date range<select id="strategy-period">
+          <option value="all">Full period</option>
+          <option value="early">Jan–Jul</option>
+          <option value="late">Aug–Nov 24</option>
+        </select></label>
+      </div>
+    </div>
+    <div class="controls scope" role="group" id="strategy-groups" aria-label="Comparison group">
+      <button type="button" data-group="chosen" aria-pressed="true">Picked rules</button>
+      <button type="button" data-group="top1" aria-pressed="false">Top 1</button>
+      <button type="button" data-group="top2" aria-pressed="false">Top 2</button>
+      <button type="button" data-group="no" aria-pressed="false">NO</button>
+      <button type="button" data-group="size" aria-pressed="false">Sizing</button>
+    </div>
+    <div id="strategy-chart" class="chart" aria-label="Strategy return on spend"></div>
+    <div id="matrix"></div>
+    <p id="matrix-note" class="subtle"></p>
+    <p id="strategy-period-note" class="subtle" aria-live="polite" hidden></p>
+    <a href="#selection-evidence" class="inline-link" id="selection-link" data-tab="strategies">Selection evidence</a>
+    <button type="button" class="expand" aria-expanded="false" aria-controls="metric-methods">Metric definitions</button>
+    <div id="metric-methods" hidden>
+      <p class="subtle"><strong>Profit factor</strong> divides gains by losses in dollars. <strong>EV per trade</strong> is historical net P&amp;L per traded station-day. Both combine that day’s fills and include fees.</p>
+      <p class="subtle"><strong>Max drawdown %</strong> measures the largest drop from a peak in reference equity by market date. <span id="drawdown-basis"></span></p>
+      <p class="subtle"><strong>Sharpe</strong> annualizes daily net P&amp;L on fixed capital, using a zero risk-free rate and verified market dates. Dates with verified coverage and no fills count as zero.</p>
+    </div>
+  </section>
+  <section class="surface" id="liquidity">
+    <h2>One-shot vs. sliced orders</h2>
+    <div id="liquidity-chart" class="chart" aria-label="One-shot and sliced results by initial order-book depth"></div>
+    <p id="liquidity-note" class="subtle"></p>
+    <button type="button" class="expand" aria-expanded="false" aria-controls="liquidity-table">Execution metrics</button><div id="liquidity-table" hidden></div>
+  </section>
+  <section class="surface" id="selection-evidence">
+    <h2>How the 11 were chosen</h2>
+    <p class="evidence-lead"><strong>Nine stations kept their YES rules from the live bot.</strong> We used past results to add Austin and Amsterdam and to choose which four stations would also trade NO.</p>
+    <h3 class="evidence-checks">Checks through Nov 24</h3>
+    <div id="selection-checks" class="evidence-grid"></div>
+    <p class="subtle">Both checks use simulated fills and cover some of the same dates.</p>
+    <h3 class="evidence-checks">Do the additions hold up on new dates?</h3>
+    <p id="protocol-window" class="subtle"></p>
+    <div class="protocol-actions">
+      <a id="protocol-download" class="inline-link">Download the fixed test plan</a>
+      <button type="button" class="expand" aria-expanded="false" aria-controls="protocol-details">Plan details</button>
+    </div>
+    <div id="protocol-details" hidden><p id="protocol-recorded" class="subtle"></p><code id="protocol-fingerprint" class="fingerprint"></code></div>
+  </section>
+</div>
+<div class="panel" role="tabpanel" id="panel-risk" aria-labelledby="tab-risk" tabindex="0" hidden>
+  <section class="surface" id="risk">
+    <h2>Profit and drawdown</h2>
+    <div id="equity" class="chart" aria-label="Cumulative profit and loss and drawdown"></div>
+    <p id="metrics-full" class="metric-strip"></p>
+  </section>
+  <section class="surface">
+    <div class="section-head"><h2>Monte Carlo</h2><label>Horizon<select id="horizon"><option value="28">28 days</option><option value="56">56 days</option><option value="84">84 days</option></select></label></div>
+    <p class="subtle" id="simulation-status" aria-live="polite"></p><div id="simulation-chart" class="chart" aria-label="Simulated final profit and loss"></div><div id="simulation-table"></div>
+  </section>
+</div>
+</main>
+<script>__PLOTLY__</script>
+<script type="application/octet-stream" id="report-data">__REPORT_DATA__</script>
+<script>__DASHBOARD_SCRIPT__</script>
+</body></html>
