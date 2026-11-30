@@ -1,6 +1,6 @@
 # Agent handoff
 
-This repository is the historical research replay for Arison Weather’s Polymarket temperature strategies. It contains the replay engine, tests, and report generator. The interactive report is available on the private repository’s [release page](https://github.com/FarisFadilArifin/arison-weather-backtest/releases/tag/backtest-2026-11-24).
+This repository is the historical research replay for Arison Weather’s Polymarket temperature strategies. It contains the replay engine, tests, and report generator. View the [interactive report](https://farisfadilarifin.github.io/arison-weather-backtest/) or get the offline HTML from the [release page](https://github.com/FarisFadilArifin/arison-weather-backtest/releases/tag/backtest-2026-11-24).
 
 ## Read first
 

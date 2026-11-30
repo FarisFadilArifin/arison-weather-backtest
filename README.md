@@ -2,9 +2,7 @@
 
 A historical order-book replay for Polymarket daily maximum-temperature markets. This release covers **January 1 through November 24, 2026**, with a **15-minute entry delay**.
 
-**[Download the interactive HTML report](https://github.com/FarisFadilArifin/arison-weather-backtest/releases/download/backtest-2026-11-24/arison-weather-backtest-15m.html)** · [GitHub release](https://github.com/FarisFadilArifin/arison-weather-backtest/releases/tag/backtest-2026-11-24)
-
-Download the file and open it in a current browser. The report works offline. GitHub requires access to this private repository to download it.
+**[Open the interactive report](https://farisfadilarifin.github.io/arison-weather-backtest/)** · [Download the offline HTML](https://github.com/FarisFadilArifin/arison-weather-backtest/releases/download/backtest-2026-11-24/arison-weather-backtest-15m.html)
 
 ## What the report covers
 
