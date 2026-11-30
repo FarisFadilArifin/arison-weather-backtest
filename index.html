@@ -122,6 +122,7 @@ th,td{text-align:right;padding:9px 10px;border-bottom:1px solid var(--line);whit
   </section>
   <section class="surface" id="coverage-details">
     <h2>Data coverage</h2>
+    <p class="subtle"><strong>Entry timing.</strong> The 15-minute delay is measured from 08:00 at each station. If the forecast arrives after 08:15, entries wait for it. The window still closes at 09:12.</p>
     <div id="coverage-chart" class="chart" aria-label="Monthly station-day coverage by reason"></div>
     <p id="evidence-note" class="subtle"></p>
     <label class="check"><input type="checkbox" id="pre-entry">Exclude days matched after settlement</label>
@@ -4604,7 +4605,8 @@ return Plotly;
     by('period-heading').textContent=by('period').value==='week'?'Weekly P&L':'Monthly P&L';
     const dates=s.chronological;
     const retrospective=coverage.filter(row=>row[4]&&processed.has(dayKey(row[0],row[1]))).length;
-    by('scope-note').textContent=(dates.length?dateLabel.formatRange(utcDate(dates[0]),utcDate(dates.at(-1)))+' · ':'')+'15-minute entry';
+    by('scope-note').textContent=(dates.length?dateLabel.formatRange(utcDate(dates[0]),utcDate(dates.at(-1)))+' · ':'')+
+      '15-minute delay · 08:15–09:12 station-local time';
     metrics(s,arm);
     by('evidence-note').textContent=[count(s.n)+' verified station-days',picked?'$1,000 shared wallet':'Independent funding per setting',
       count(retrospective)+' matched after settlement'].join(' · ');
